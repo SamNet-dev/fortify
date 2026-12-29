@@ -3,10 +3,20 @@ set -euo pipefail
 # Fortify — modules/antabuse.sh
 # Cross-protocol anti-abuse: torrent, SMTP, flood detection & blocking
 
+readonly AA_SMTP="fortify-antabuse-smtp"
+readonly AA_TORRENT="fortify-antabuse-torrent"
+readonly AA_RATE="fortify-antabuse-ratelimit"
+readonly AA_BLOCKED="fortify-antabuse-manual"
+readonly AA_ALLOWED="fortify-antabuse-whitelist"
+# New connections per minute from one IP. People behind one mobile operator share an IP,
+# and every page opened through a proxy makes dozens of connections.
+readonly AA_DEFAULT_RATE=600
+readonly AA_CONNTRACK=131072
+
 # ── Metadata ────────────────────────────────────────────────
 
 antabuse_name() { echo "Anti-Abuse"; }
-antabuse_describe() { echo "Torrent/SMTP/flood blocking, auto-ban, monitoring"; }
+antabuse_describe() { echo "Torrent/SMTP/flood blocking, IP block list"; }
 
 # ── Detection ───────────────────────────────────────────────
 
@@ -14,22 +24,24 @@ antabuse_detect() {
     # Active whenever any proxy/VPN service is running
     # Note: can't rely on ACTIVE_MODULES here — antabuse sorts first alphabetically,
     # so ACTIVE_MODULES may not be populated yet during scan_services()
-    # _pgrep_x matches exact names; use a loop for each process
-    local _proc
-    for _proc in xray v2ray wg-quick wireguard dnstt-server sing-box hysteria openvpn; do
-        _pgrep_x "$_proc" &>/dev/null && return 0
+    local _proc svc
+    for _proc in xray xray-linux-amd64 xray-linux-arm64 v2ray x-ui dnstt-server sing-box hysteria openvpn; do
+        _pgrep_x "${_proc:0:15}" &>/dev/null && return 0   # the kernel cuts names at 15 characters
     done
 
-    # Check for active services
-    for svc in xray x-ui marzban sing-box hysteria openvpn; do
+    for svc in xray x-ui marzban sing-box hysteria-server openvpn-server@server openvpn@server; do
         service_is_active "$svc" 2>/dev/null && return 0
     done
 
     # Also active if WireGuard interfaces exist
     has_cmd wg && [[ -n "$(wg show interfaces 2>/dev/null)" ]] && return 0
 
-    # Fallback: active if there are fortify firewall rules
-    has_cmd iptables && iptables -L "${FORTIFY_CHAIN}_OUT" -n &>/dev/null 2>&1 && return 0
+    # Or if its rules are already in place
+    local tag
+    for tag in "$AA_SMTP" "$AA_TORRENT" "$AA_RATE" "$AA_BLOCKED"; do
+        fw_has_rule out "$tag" && return 0
+        fw_has_rule in "$tag" && return 0
+    done
     return 1
 }
 
@@ -55,28 +67,24 @@ antabuse_score() {
     _aa_is_torrent_blocked || score=$((score - 25))
     _aa_has_rate_limits || score=$((score - 20))
 
-    # Check conntrack limits
+    # A full connection table drops everybody. (Not readable until the module is loaded.)
     local conntrack_max
-    conntrack_max=$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null || echo "0")
-    [[ "$conntrack_max" =~ ^[0-9]+$ ]] || conntrack_max=0
-    [[ $conntrack_max -eq 0 || $conntrack_max -gt 500000 ]] && score=$((score - 10))
+    conntrack_max=$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null || echo "")
+    [[ "$conntrack_max" =~ ^[0-9]+$ && $conntrack_max -lt 65536 ]] && score=$((score - 10))
 
     [[ $score -lt 0 ]] && score=0
     echo "$score"
 }
 
 antabuse_findings() {
-    _aa_is_smtp_blocked && \
-        echo "OK:SMTP ports blocked outbound (anti-spam)" || \
-        echo "CRITICAL:SMTP ports open — server can send spam"
+    if _aa_is_smtp_blocked; then echo "OK:SMTP ports blocked outbound (anti-spam)"
+    else echo "CRITICAL:SMTP ports open — server can send spam"; fi
 
-    _aa_is_torrent_blocked && \
-        echo "OK:Torrent ports blocked outbound" || \
-        echo "WARN:Torrent ports open (DMCA/abuse risk)"
+    if _aa_is_torrent_blocked; then echo "OK:Torrent ports blocked outbound"
+    else echo "WARN:Torrent ports open (DMCA/abuse risk)"; fi
 
-    _aa_has_rate_limits && \
-        echo "OK:Connection rate limiting active" || \
-        echo "WARN:No rate limiting (flood risk)"
+    if _aa_has_rate_limits; then echo "OK:Connection rate limiting active"
+    else echo "WARN:No rate limiting (flood risk)"; fi
 }
 
 # ── Menu ────────────────────────────────────────────────────
@@ -85,32 +93,24 @@ antabuse_menu() {
     set +e
     while true; do
         # Dynamic labels: show block/unblock based on current state
-        local smtp_label smtp_action torrent_label torrent_action rate_label rate_action
-        if _aa_is_smtp_blocked; then
-            smtp_label="Unblock SMTP"; smtp_action="unblock_smtp"
-        else
-            smtp_label="Block SMTP (anti-spam)"; smtp_action="block_smtp"
-        fi
-        if _aa_is_torrent_blocked; then
-            torrent_label="Unblock torrent ports"; torrent_action="unblock_torrent"
-        else
-            torrent_label="Block torrent ports"; torrent_action="block_torrent"
-        fi
-        if _aa_has_rate_limits; then
-            rate_label="Disable rate limiting"; rate_action="unblock_rate"
-        else
-            rate_label="Enable connection rate limiting"; rate_action="block_rate"
-        fi
+        local smtp_label="Block SMTP (anti-spam)" smtp_action=_aa_block_smtp
+        local torrent_label="Block torrent ports" torrent_action=_aa_block_torrent_ports
+        local rate_label="Enable connection rate limiting" rate_action=_aa_enable_rate_limiting
+        local dpi_label="Block torrent via DPI strings" dpi_action=_aa_block_torrent_dpi
+        fw_has_rule out "$AA_SMTP" && { smtp_label="Unblock SMTP"; smtp_action=_aa_unblock_smtp; }
+        fw_has_rule out "$AA_TORRENT" && { torrent_label="Unblock torrent ports"; torrent_action=_aa_unblock_torrent; }
+        fw_has_rule in "$AA_RATE" && { rate_label="Disable rate limiting"; rate_action=_aa_unblock_rate; }
+        _aa_has_dpi && { dpi_label="Disable torrent DPI"; dpi_action=_aa_unblock_dpi; }
 
         local opts=(
             "$smtp_label"
             "$torrent_label"
-            "Block torrent via DPI strings"
+            "$dpi_label"
             "$rate_label"
             "Set conntrack limits"
             "Block IP or range"
             "Whitelist IP or range"
-            "View blocked IPs"
+            "View / remove blocked and whitelisted IPs"
             "Remove all anti-abuse rules"
             "Apply all recommended"
             "Back"
@@ -118,12 +118,12 @@ antabuse_menu() {
         local descs=(
             "$(_aa_smtp_status) — ports 25,465,587 outbound"
             "$(_aa_torrent_status) — common P2P ports"
-            "Deep packet inspection for BitTorrent"
-            "$(_aa_rate_status) — per-IP SYN flood limit"
+            "Search packets for BitTorrent text (iptables only)"
+            "$(_aa_rate_status) — new connections per IP"
             "Max concurrent connections tracked"
             "Block single IP or CIDR range (e.g. 1.2.3.0/24)"
             "Allow IP/range to bypass all blocks"
-            ""
+            "Show the lists and take entries off"
             "Clean removal of all Fortify anti-abuse rules"
             "Enable all anti-abuse protections"
             ""
@@ -131,11 +131,11 @@ antabuse_menu() {
 
         if tui_menu "Anti-Abuse Protection" opts descs; then
             case $MENU_RESULT in
-                0) [[ "$smtp_action" == "block_smtp" ]] && _aa_block_smtp || _aa_unblock_smtp ;;
-                1) [[ "$torrent_action" == "block_torrent" ]] && _aa_block_torrent_ports || _aa_unblock_torrent ;;
-                2) _aa_block_torrent_dpi ;;
-                3) [[ "$rate_action" == "block_rate" ]] && _aa_enable_rate_limiting || _aa_unblock_rate ;;
-                4) _aa_set_conntrack ;;
+                0) $smtp_action; tui_pause ;;
+                1) $torrent_action; tui_pause ;;
+                2) $dpi_action; tui_pause ;;
+                3) $rate_action; tui_pause ;;
+                4) _aa_set_conntrack; tui_pause ;;
                 5) _aa_block_ip_interactive ;;
                 6) _aa_whitelist_ip_interactive ;;
                 7) _aa_view_blocked ;;
@@ -150,393 +150,217 @@ antabuse_menu() {
 }
 
 antabuse_backup_paths() {
-    # Antabuse modifies sysctl — back up the config
-    echo "/etc/sysctl.conf"
+    # Antabuse modifies sysctl and the saved firewall rules
+    printf '%s\n' "$FORTIFY_SYSCTL_FILE" "$FW_NFT_FILE" "${FW_STATE_DIR}/iptables.v4" "${FW_STATE_DIR}/iptables.v6"
+    if [[ -f /etc/sysctl.conf ]]; then echo "/etc/sysctl.conf"; fi
 }
 
 antabuse_apply_profile() {
-    local profile_file="$1"
-    local section
-    section=$(sed -n '/^\[antabuse\]/,/^\[/p' "$profile_file" 2>/dev/null)
-    [[ -z "$section" ]] && return
+    local section rc=0
+    section=$(_profile_section "$1" "antabuse")
+    [[ -z "$section" ]] && return 0
 
-    local smtp_block torrent_block torrent_dpi flood_detection flood_threshold
-    smtp_block=$(_profile_val "$section" "smtp_block")
-    torrent_block=$(_profile_val "$section" "torrent_block")
-    torrent_dpi=$(_profile_val "$section" "torrent_dpi")
-    flood_detection=$(_profile_val "$section" "flood_detection")
-    flood_threshold=$(_profile_val "$section" "flood_threshold")
+    fw_init_chains || return 1
 
-    fw_init_chains
+    if _profile_is "$section" smtp_block yes; then _aa_block_smtp || rc=1
+    elif _profile_is "$section" smtp_block no && fw_has_rule out "$AA_SMTP"; then _aa_unblock_smtp || rc=1; fi
 
-    if [[ "$smtp_block" == "yes" ]]; then
-        fw_block_port_out "25" "tcp" "fortify-antabuse-smtp"
-        fw_block_port_out "465" "tcp" "fortify-antabuse-smtp"
-        fw_block_port_out "587" "tcp" "fortify-antabuse-smtp"
-        msg_ok "SMTP blocked (profile)"
-    fi
+    if _profile_is "$section" torrent_block yes; then _aa_block_torrent_ports || rc=1
+    elif _profile_is "$section" torrent_block no && fw_has_rule out "$AA_TORRENT"; then _aa_unblock_torrent || rc=1; fi
 
-    if [[ "$torrent_block" == "yes" ]]; then
-        for port in 6881 6882 6883 6884 6885 6886 6887 6888 6889 6969 1337 2710 4662 4672 51413 58261 58262; do
-            fw_block_port_out "$port" "tcp" "fortify-antabuse-torrent"
-            fw_block_port_out "$port" "udp" "fortify-antabuse-torrent"
-        done
-        msg_ok "Torrent ports blocked (profile)"
-    fi
+    if _profile_is "$section" torrent_dpi yes; then
+        # Not possible on nftables; the port block above still applies
+        if [[ "$FW_BACKEND" == "iptables" ]]; then _aa_block_torrent_dpi || rc=1
+        else msg_info "Torrent DPI needs the iptables backend — ports are blocked, DPI skipped"; fi
+    elif _profile_is "$section" torrent_dpi no && _aa_has_dpi; then _aa_unblock_dpi || rc=1; fi
 
-    if [[ "$torrent_dpi" == "yes" ]]; then
-        _aa_block_torrent_dpi_silent
-        msg_ok "Torrent DPI blocking enabled (profile)"
-    fi
+    if _profile_is "$section" flood_detection yes; then
+        local rate
+        rate=$(_profile_val "$section" "flood_threshold"); rate="${rate:-$AA_DEFAULT_RATE}"
+        if [[ "$rate" =~ ^[1-9][0-9]{0,5}$ ]]; then _aa_limit_connections "$rate" || rc=1
+        else msg_err "Profile: flood_threshold must be a number (new connections per minute): ${rate}"; rc=1; fi
+    elif _profile_is "$section" flood_detection no && fw_has_rule in "$AA_RATE"; then _aa_unblock_rate || rc=1; fi
 
-    if [[ "$flood_detection" == "yes" ]]; then
-        local rate="${flood_threshold:-30}"
-        [[ "$rate" =~ ^[0-9]+$ && "$rate" -gt 0 ]] || rate=30
-        case "${FW_BACKEND}" in
-            iptables)
-                if ! iptables -C "${FORTIFY_CHAIN}_IN" -p tcp --syn \
-                    -m hashlimit --hashlimit-above "${rate}/minute" --hashlimit-mode srcip \
-                    --hashlimit-name "fortify_global" -j DROP 2>/dev/null; then
-                    iptables -A "${FORTIFY_CHAIN}_IN" -p tcp --syn \
-                        -m hashlimit --hashlimit-above "${rate}/minute" --hashlimit-mode srcip \
-                        --hashlimit-name "fortify_global" -j DROP \
-                        -m comment --comment "fortify-antabuse-ratelimit"
-                fi
-                ;;
-            nft)
-                if ! nft list chain inet fortify input 2>/dev/null | grep "fortify-antabuse-ratelimit" >/dev/null 2>&1; then
-                    nft add rule inet fortify input tcp flags syn \
-                        meter fortify_global "{ ip saddr limit rate over ${rate}/minute }" drop \
-                        comment "\"fortify-antabuse-ratelimit\"" 2>/dev/null || log_warn "nft rate limit rule failed"
-                fi
-                ;;
-        esac
-        msg_ok "Flood detection enabled at ${rate}/min (profile)"
-    fi
-
-    fw_save
-}
-
-# Silent DPI blocking for profile use (no tui_pause)
-_aa_block_torrent_dpi_silent() {
-    case "${FW_BACKEND}" in
-        iptables)
-            if ! iptables -C "${FORTIFY_CHAIN}_OUT" -m string --string "BitTorrent" --algo bm -j DROP 2>/dev/null; then
-                iptables -A "${FORTIFY_CHAIN}_OUT" -m string --string "BitTorrent" --algo bm -j DROP \
-                    -m comment --comment "fortify-antabuse-bt-dpi"
-            fi
-            if ! iptables -C "${FORTIFY_CHAIN}_OUT" -m string --string "BitTorrent protocol" --algo bm -j DROP 2>/dev/null; then
-                iptables -A "${FORTIFY_CHAIN}_OUT" -m string --string "BitTorrent protocol" --algo bm -j DROP \
-                    -m comment --comment "fortify-antabuse-bt-dpi"
-            fi
-            if ! iptables -C "${FORTIFY_CHAIN}_OUT" -m string --string "d1:ad2:id20:" --algo bm -j DROP 2>/dev/null; then
-                iptables -A "${FORTIFY_CHAIN}_OUT" -m string --string "d1:ad2:id20:" --algo bm -j DROP \
-                    -m comment --comment "fortify-antabuse-dht-dpi"
-            fi
-            if ! iptables -C "${FORTIFY_CHAIN}_OUT" -p tcp -m string --string "GET /announce" --algo bm -j DROP 2>/dev/null; then
-                iptables -A "${FORTIFY_CHAIN}_OUT" -p tcp -m string --string "GET /announce" --algo bm -j DROP \
-                    -m comment --comment "fortify-antabuse-announce-dpi"
-            fi
-            ;;
-        nft)
-            log_warn "DPI string matching not available for nftables"
-            ;;
-    esac
+    return $rc
 }
 
 # ── Internal: Status checks ─────────────────────────────────
+# These ask the kernel whether every port is really blocked, no matter who added the rule
 
-_aa_is_smtp_blocked() {
-    [[ -z "$FW_BACKEND" ]] && fw_detect_backend
-    case "${FW_BACKEND}" in
-        iptables)
-            iptables -C "${FORTIFY_CHAIN}_OUT" -p tcp --dport 25 -j DROP 2>/dev/null && \
-            iptables -C "${FORTIFY_CHAIN}_OUT" -p tcp --dport 465 -j DROP 2>/dev/null && \
-            iptables -C "${FORTIFY_CHAIN}_OUT" -p tcp --dport 587 -j DROP 2>/dev/null
-            ;;
-        nft)
-            # Use grep > /dev/null (not -q) to avoid SIGPIPE with pipefail
-            nft list chain inet fortify output 2>/dev/null | grep "fortify-antabuse-smtp" >/dev/null 2>&1
-            ;;
-        *) return 1 ;;
-    esac
-}
+_aa_is_smtp_blocked() { fw_is_blocked_out "$(fw_port_profile smtp || echo 25,465,587)" tcp; }
 
 _aa_is_torrent_blocked() {
-    [[ -z "$FW_BACKEND" ]] && fw_detect_backend
-    case "${FW_BACKEND}" in
-        iptables)
-            iptables -C "${FORTIFY_CHAIN}_OUT" -p tcp --dport 6881 -j DROP 2>/dev/null
-            ;;
-        nft)
-            nft list chain inet fortify output 2>/dev/null | grep "fortify-antabuse-torrent" >/dev/null 2>&1
-            ;;
-        *) return 1 ;;
-    esac
+    local ports
+    ports=$(fw_port_profile torrent) || return 1
+    fw_is_blocked_out "$ports" tcp && fw_is_blocked_out "$ports" udp
 }
 
-_aa_has_rate_limits() {
-    [[ -z "$FW_BACKEND" ]] && fw_detect_backend
-    case "${FW_BACKEND}" in
-        iptables)
-            iptables -L "${FORTIFY_CHAIN}_IN" -n 2>/dev/null | grep -q "hashlimit"
-            ;;
-        nft)
-            nft list chain inet fortify input 2>/dev/null | grep "fortify-antabuse-ratelimit" >/dev/null 2>&1
-            ;;
-        *) return 1 ;;
-    esac
-}
+_aa_has_rate_limits() { fw_has_rule in "$AA_RATE" || fw_has_rule in "fortify-syn-limit"; }
+_aa_has_dpi() { fw_has_rule out "fortify-antabuse-bt-dpi"; }
 
 _aa_smtp_status() {
-    _aa_is_smtp_blocked && echo "${C_GREEN}blocked${C_RESET}" || echo "${C_RED}open${C_RESET}"
+    if _aa_is_smtp_blocked; then echo "${C_GREEN}blocked${C_RESET}"; else echo "${C_RED}open${C_RESET}"; fi
 }
 
 _aa_torrent_status() {
-    _aa_is_torrent_blocked && echo "${C_GREEN}blocked${C_RESET}" || echo "${C_RED}open${C_RESET}"
+    if _aa_is_torrent_blocked; then echo "${C_GREEN}blocked${C_RESET}"; else echo "${C_RED}open${C_RESET}"; fi
 }
 
 _aa_rate_status() {
-    _aa_has_rate_limits && echo "${C_GREEN}active${C_RESET}" || echo "${C_YELLOW}not configured${C_RESET}"
+    if _aa_has_rate_limits; then echo "${C_GREEN}active${C_RESET}"; else echo "${C_YELLOW}not configured${C_RESET}"; fi
 }
 
 # ── Internal: Unblock/Remove actions ───────────────────────
 
-_aa_unblock_smtp() {
-    fw_remove_by_comment "fortify-antabuse-smtp"
-    fw_save
-    msg_ok "SMTP ports unblocked"
-    log_info "Anti-abuse: SMTP unblocked"
-    tui_pause
+# _aa_remove "message" <tag>...
+_aa_remove() {
+    local text="$1" tag; shift
+    for tag in "$@"; do fw_remove_by_comment "$tag"; done
+    fw_save || return 1
+    log_info "Anti-abuse: ${text}"
+    msg_done "$text"
 }
-
-_aa_unblock_torrent() {
-    fw_remove_by_comment "fortify-antabuse-torrent"
-    fw_save
-    msg_ok "Torrent ports unblocked"
-    log_info "Anti-abuse: Torrent unblocked"
-    tui_pause
-}
-
-_aa_unblock_rate() {
-    fw_remove_by_comment "fortify-antabuse-ratelimit"
-    fw_save
-    msg_ok "Rate limiting removed"
-    log_info "Anti-abuse: Rate limiting removed"
-    tui_pause
-}
+_aa_unblock_smtp()    { _aa_remove "SMTP ports unblocked" "$AA_SMTP" "fortify-dnstt-smtp"; }
+_aa_unblock_torrent() { _aa_remove "Torrent ports unblocked" "$AA_TORRENT" "fortify-dnstt-torrent"; }
+_aa_unblock_rate()    { _aa_remove "Rate limiting removed" "$AA_RATE"; }
+_aa_unblock_dpi()     { _aa_remove "Torrent DPI removed" fortify-antabuse-{bt,dht,announce}-dpi; }
 
 _aa_remove_all() {
-    if ! tui_confirm "Remove ALL anti-abuse firewall rules?"; then
+    if ! tui_confirm "Remove ALL anti-abuse firewall rules (also blocked and whitelisted IPs)?"; then
         return
     fi
-    # Remove all rules tagged with fortify-antabuse-*
-    fw_remove_by_comment "fortify-antabuse-smtp"
-    fw_remove_by_comment "fortify-antabuse-torrent"
-    fw_remove_by_comment "fortify-antabuse-ratelimit"
-    fw_remove_by_comment "fortify-antabuse-bt-dpi"
-    fw_remove_by_comment "fortify-antabuse-dht-dpi"
-    fw_remove_by_comment "fortify-antabuse-announce-dpi"
-    fw_save
-    msg_ok "All anti-abuse rules removed"
-    log_info "Anti-abuse: All rules removed"
+    _aa_remove "All anti-abuse rules removed" "$AA_SMTP" "$AA_TORRENT" "$AA_RATE" "$AA_BLOCKED" "$AA_ALLOWED" \
+        fortify-antabuse-{bt,dht,announce}-dpi
     tui_pause
 }
 
 # ── Internal: Block actions ────────────────────────────────
 
+_aa_failed() { msg_err "$1 — see ${FORTIFY_LOG}"; return 1; }
+
 _aa_block_smtp() {
-    fw_init_chains
-
-    # Block outgoing SMTP on all common ports
-    fw_block_port_out "25" "tcp" "fortify-antabuse-smtp"
-    fw_block_port_out "465" "tcp" "fortify-antabuse-smtp"
-    fw_block_port_out "587" "tcp" "fortify-antabuse-smtp"
-
-    fw_save
-    msg_ok "SMTP ports (25, 465, 587) blocked outbound"
+    local ports
+    ports=$(fw_port_profile smtp) || ports="25,465,587"
+    fw_init_chains && fw_block_ports_out "$ports" tcp "$AA_SMTP" && fw_save || { _aa_failed "SMTP could not be blocked"; return 1; }
     log_info "Anti-abuse: SMTP blocked"
-    tui_pause
+    msg_done "SMTP ports (${ports//,/, }) blocked outbound"
 }
 
 _aa_block_torrent_ports() {
-    fw_init_chains
-
-    # Common BitTorrent tracker and peer ports
-    local torrent_ports=(
-        6881 6882 6883 6884 6885 6886 6887 6888 6889  # Standard BT range
-        6969        # Common tracker port
-        1337        # Common tracker port
-        2710        # UDP tracker
-        4662 4672   # eDonkey/eMule
-        51413       # Transmission default
-        58261 58262 # Other common
-    )
-
-    for port in "${torrent_ports[@]}"; do
-        fw_block_port_out "$port" "tcp" "fortify-antabuse-torrent"
-        fw_block_port_out "$port" "udp" "fortify-antabuse-torrent"
-    done
-
-    fw_save
-    msg_ok "Torrent ports blocked (${#torrent_ports[@]} ports, TCP+UDP)"
+    local ports
+    ports=$(fw_port_profile torrent) || { _aa_failed "Torrent port list is missing"; return 1; }
+    fw_init_chains && fw_block_ports_out "$ports" tcp "$AA_TORRENT" && fw_block_ports_out "$ports" udp "$AA_TORRENT" && \
+        fw_save || { _aa_failed "Torrent ports could not be blocked"; return 1; }
     log_info "Anti-abuse: torrent ports blocked"
-    tui_pause
+    msg_done "Torrent ports blocked (TCP+UDP)"
 }
 
 _aa_block_torrent_dpi() {
-    fw_init_chains
+    local rc=0
+    fw_init_chains || return 1
+    fw_block_torrent_dpi || rc=$?
+    if [[ $rc -eq 2 ]]; then
+        msg_warn "nftables cannot search inside packets, so this works with iptables only"
+        msg_info "Use port blocking here, or bittorrent blocking in Xray / sing-box (sniffing)"
+        return 1
+    fi
+    [[ $rc -eq 0 ]] && fw_save || { _aa_failed "Torrent DPI could not be enabled"; return 1; }
+    msg_done "BitTorrent DPI string matching enabled (unencrypted torrent traffic)"
+}
 
-    # String matching for BitTorrent protocol headers
-    # This catches torrent traffic even on non-standard ports
-    case "${FW_BACKEND}" in
-        iptables)
-            # BitTorrent protocol string
-            if ! iptables -C "${FORTIFY_CHAIN}_OUT" -m string --string "BitTorrent" --algo bm -j DROP 2>/dev/null; then
-                iptables -A "${FORTIFY_CHAIN}_OUT" -m string --string "BitTorrent" --algo bm -j DROP \
-                    -m comment --comment "fortify-antabuse-bt-dpi"
-            fi
-            if ! iptables -C "${FORTIFY_CHAIN}_OUT" -m string --string "BitTorrent protocol" --algo bm -j DROP 2>/dev/null; then
-                iptables -A "${FORTIFY_CHAIN}_OUT" -m string --string "BitTorrent protocol" --algo bm -j DROP \
-                    -m comment --comment "fortify-antabuse-bt-dpi"
-            fi
-            # DHT
-            if ! iptables -C "${FORTIFY_CHAIN}_OUT" -m string --string "d1:ad2:id20:" --algo bm -j DROP 2>/dev/null; then
-                iptables -A "${FORTIFY_CHAIN}_OUT" -m string --string "d1:ad2:id20:" --algo bm -j DROP \
-                    -m comment --comment "fortify-antabuse-dht-dpi"
-            fi
-            # Announce
-            if ! iptables -C "${FORTIFY_CHAIN}_OUT" -p tcp -m string --string "GET /announce" --algo bm -j DROP 2>/dev/null; then
-                iptables -A "${FORTIFY_CHAIN}_OUT" -p tcp -m string --string "GET /announce" --algo bm -j DROP \
-                    -m comment --comment "fortify-antabuse-announce-dpi"
-            fi
-
-            fw_save
-            msg_ok "BitTorrent DPI string matching enabled"
-            ;;
-        nft)
-            msg_warn "DPI string matching not yet implemented for nftables"
-            msg_info "Consider using port-based blocking instead"
-            ;;
-        *)
-            msg_err "DPI not supported on ${FW_BACKEND}"
-            ;;
-    esac
-
-    tui_pause
+_aa_limit_connections() {
+    fw_init_chains && fw_new_conn_limit "$1" "$AA_RATE" && fw_save || { _aa_failed "Rate limit could not be enabled"; return 1; }
+    msg_done "New connections limited to ${1}/min per IP"
 }
 
 _aa_enable_rate_limiting() {
     local rate
-    rate=$(tui_prompt "Max new connections per IP per minute" "30")
-    [[ "$rate" =~ ^[0-9]+$ && "$rate" -gt 0 ]] || { msg_err "Invalid rate: must be a positive number"; tui_pause; return; }
+    msg_info "People behind one mobile operator share an IP. Below 300 real users notice it."
+    rate=$(tui_prompt "Max new connections per IP per minute" "$AA_DEFAULT_RATE")
+    [[ "$rate" =~ ^[1-9][0-9]{0,5}$ ]] || { msg_err "Invalid rate: must be a number from 1 to 999999"; return 1; }
+    _aa_limit_connections "$rate"
+}
 
-    fw_init_chains
-
-    # Rate limit new incoming connections globally
-    case "${FW_BACKEND}" in
-        iptables)
-            if ! iptables -C "${FORTIFY_CHAIN}_IN" -p tcp --syn \
-                -m hashlimit --hashlimit-above "${rate}/minute" --hashlimit-mode srcip \
-                --hashlimit-name "fortify_global" -j DROP 2>/dev/null; then
-                iptables -A "${FORTIFY_CHAIN}_IN" -p tcp --syn \
-                    -m hashlimit --hashlimit-above "${rate}/minute" --hashlimit-mode srcip \
-                    --hashlimit-name "fortify_global" -j DROP \
-                    -m comment --comment "fortify-antabuse-ratelimit"
-            fi
-            ;;
-        nft)
-            if ! nft list chain inet fortify input 2>/dev/null | grep "fortify-antabuse-ratelimit" >/dev/null 2>&1; then
-                nft add rule inet fortify input tcp flags syn \
-                    meter fortify_global "{ ip saddr limit rate over ${rate}/minute }" drop \
-                    comment "\"fortify-antabuse-ratelimit\"" 2>/dev/null || log_warn "nft rate limit rule failed"
-            fi
-            ;;
-    esac
-
-    fw_save
-    msg_ok "Connection rate limited to ${rate}/min per IP"
-    tui_pause
+# Never lower a value that the server already has
+_aa_raise_conntrack() {
+    local current
+    current=$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null || echo 0)
+    [[ "$current" =~ ^[0-9]+$ ]] || current=0
+    if [[ $current -ge $AA_CONNTRACK ]]; then
+        msg_ok "conntrack max is already ${current}"
+    elif _sysctl_persist "net.netfilter.nf_conntrack_max" "$AA_CONNTRACK"; then
+        msg_done "conntrack max set to ${AA_CONNTRACK}"
+    else
+        msg_warn "conntrack max could not be set now (container?)"
+    fi
 }
 
 _aa_set_conntrack() {
-    local current
+    local current new_max
     current=$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null || echo "unknown")
     msg_info "Current conntrack max: ${current}"
 
-    local new_max
-    new_max=$(tui_prompt "New conntrack max" "131072")
-    [[ "$new_max" =~ ^[0-9]+$ && "$new_max" -ge 1024 ]] || { msg_err "Invalid value: must be numeric and >= 1024"; tui_pause; return; }
+    new_max=$(tui_prompt "New conntrack max" "$AA_CONNTRACK")
+    [[ "$new_max" =~ ^[1-9][0-9]{3,8}$ && "$new_max" -ge 16384 ]] || { msg_err "Invalid value: must be a number of at least 16384"; return 1; }
 
-    _sysctl_persist "net.netfilter.nf_conntrack_max" "$new_max"
+    if _sysctl_persist "net.netfilter.nf_conntrack_max" "$new_max"; then
+        msg_done "conntrack max set to ${new_max}"
+    else
+        msg_err "The kernel did not accept this value"
+        return 1
+    fi
+}
 
-    msg_ok "conntrack max set to ${new_max}"
-    tui_pause
+_aa_ask_ip() {
+    local ip
+    ip=$(tui_prompt "$1") || return 1
+    ip="${ip//[[:space:]]/}"
+    [[ -n "$ip" ]] || return 1
+    if ! is_valid_ip "$ip" && ! is_valid_cidr "$ip"; then
+        msg_err "Invalid IP/CIDR: ${ip}"
+        return 1
+    fi
+    echo "$ip"
 }
 
 _aa_block_ip_interactive() {
     local ip
-    ip=$(tui_prompt "IP or CIDR range to block (e.g. 1.2.3.4 or 10.0.0.0/8)")
-
-    if [[ -z "$ip" ]]; then
-        return
+    if ip=$(_aa_ask_ip "IP or CIDR range to block (e.g. 1.2.3.4 or 10.0.0.0/8)"); then
+        if fw_init_chains && fw_block_ip "$ip" "$AA_BLOCKED" && fw_save; then msg_done "Blocked: ${ip}"
+        else msg_err "Not blocked: ${ip}"; fi
     fi
-
-    if ! is_valid_ip "$ip" && ! is_valid_cidr "$ip"; then
-        msg_err "Invalid IP/CIDR: ${ip}"
-        tui_pause
-        return
-    fi
-
-    fw_init_chains
-    fw_block_ip "$ip" "fortify-antabuse-manual"
-    fw_save
-    msg_ok "Blocked: ${ip}"
     tui_pause
 }
 
 _aa_whitelist_ip_interactive() {
     local ip
-    ip=$(tui_prompt "IP or CIDR range to whitelist (e.g. 1.2.3.4 or 10.0.0.0/8)")
-
-    if [[ -z "$ip" ]]; then
-        return
+    if ip=$(_aa_ask_ip "IP or CIDR range to whitelist (e.g. 1.2.3.4 or 10.0.0.0/8)"); then
+        if fw_init_chains && fw_allow_ip "$ip" "$AA_ALLOWED" && fw_save; then
+            msg_done "Whitelisted: ${ip} (Fortify's own blocks and limits no longer apply to it)"
+        else msg_err "Not whitelisted: ${ip}"; fi
     fi
-
-    if ! is_valid_ip "$ip" && ! is_valid_cidr "$ip"; then
-        msg_err "Invalid IP address: ${ip}"
-        tui_pause
-        return
-    fi
-
-    fw_init_chains
-    fw_allow_ip "$ip" "fortify-antabuse-whitelist"
-    fw_save
-    msg_ok "Whitelisted: ${ip}"
     tui_pause
 }
 
 _aa_view_blocked() {
-    msg_header "Blocked IPs (Fortify-managed)"
+    local ips=() tags=() ip n
+    while IFS= read -r ip; do [[ -n "$ip" ]] && { ips+=("$ip"); tags+=("$AA_BLOCKED"); }; done < <(fw_list_ips "$AA_BLOCKED")
+    local blocked=${#ips[@]}
+    while IFS= read -r ip; do [[ -n "$ip" ]] && { ips+=("$ip"); tags+=("$AA_ALLOWED"); }; done < <(fw_list_ips "$AA_ALLOWED")
 
-    case "${FW_BACKEND}" in
-        iptables)
-            echo ""
-            iptables -L "${FORTIFY_CHAIN}_IN" -n 2>/dev/null | \
-                awk '/DROP/ && !/dpt:/ {print "  " $4}' | sort -u
-            echo ""
-            local count
-            count=$(iptables -L "${FORTIFY_CHAIN}_IN" -n 2>/dev/null | awk '/DROP/ && !/dpt:/ {c++} END {print c+0}')
-            msg_info "${count} IPs blocked"
-            ;;
-        nft)
-            nft list chain inet fortify input 2>/dev/null | awk '/drop/ && /saddr/ { print "  " $0 }'
-            ;;
-        *)
-            msg_info "View not available for ${FW_BACKEND}"
-            ;;
-    esac
-
+    msg_header "Blocked and whitelisted IPs"
+    msg_info "${blocked} blocked, $(( ${#ips[@]} - blocked )) whitelisted"
+    for n in "${!ips[@]}"; do
+        if [[ "${tags[$n]}" == "$AA_BLOCKED" ]]; then echo -e "  $((n + 1))) ${C_RED}blocked${C_RESET}      ${ips[$n]}"
+        else echo -e "  $((n + 1))) ${C_GREEN}whitelisted${C_RESET}  ${ips[$n]}"; fi
+    done
+    if [[ ${#ips[@]} -gt 0 ]]; then
+        n=$(tui_prompt "Number to remove (Enter = none)")
+        if [[ "$n" =~ ^[1-9][0-9]{0,4}$ && $n -le ${#ips[@]} ]]; then
+            fw_remove_by_comment "${tags[$((n - 1))]}:${ips[$((n - 1))]}" exact
+            fw_save && msg_done "Removed: ${ips[$((n - 1))]}"
+        fi
+    fi
     tui_pause
 }
 
@@ -544,45 +368,12 @@ _aa_apply_all() {
     if ! tui_confirm "Enable all anti-abuse protections?"; then
         return
     fi
-
-    fw_init_chains
-
-    msg_info "Blocking SMTP..."
-    fw_block_port_out "25" "tcp" "fortify-antabuse-smtp"
-    fw_block_port_out "465" "tcp" "fortify-antabuse-smtp"
-    fw_block_port_out "587" "tcp" "fortify-antabuse-smtp"
-
-    msg_info "Blocking torrent ports..."
-    for port in 6881 6882 6883 6884 6885 6886 6887 6888 6889 6969 1337 2710 4662 4672 51413 58261 58262; do
-        fw_block_port_out "$port" "tcp" "fortify-antabuse-torrent"
-        fw_block_port_out "$port" "udp" "fortify-antabuse-torrent"
-    done
-
-    msg_info "Enabling connection rate limiting (30/min per IP)..."
-    case "${FW_BACKEND}" in
-        iptables)
-            if ! iptables -C "${FORTIFY_CHAIN}_IN" -p tcp --syn \
-                -m hashlimit --hashlimit-above "30/minute" --hashlimit-mode srcip \
-                --hashlimit-name "fortify_global" -j DROP 2>/dev/null; then
-                iptables -A "${FORTIFY_CHAIN}_IN" -p tcp --syn \
-                    -m hashlimit --hashlimit-above "30/minute" --hashlimit-mode srcip \
-                    --hashlimit-name "fortify_global" -j DROP \
-                    -m comment --comment "fortify-antabuse-ratelimit"
-            fi
-            ;;
-        nft)
-            if ! nft list chain inet fortify input 2>/dev/null | grep "fortify-antabuse-ratelimit" >/dev/null 2>&1; then
-                nft add rule inet fortify input tcp flags syn \
-                    meter fortify_global "{ ip saddr limit rate over 30/minute }" drop \
-                    comment "\"fortify-antabuse-ratelimit\"" 2>/dev/null || log_warn "nft rate limit rule failed"
-            fi
-            ;;
-    esac
-
-    msg_info "Setting conntrack limits..."
-    _sysctl_persist "net.netfilter.nf_conntrack_max" "131072" 2>/dev/null || true
-
-    fw_save
-    msg_ok "All anti-abuse protections enabled!"
+    local rc=0
+    _aa_block_smtp || rc=1
+    _aa_block_torrent_ports || rc=1
+    _aa_limit_connections "$AA_DEFAULT_RATE" || rc=1
+    _aa_raise_conntrack
+    if [[ $rc -eq 0 ]]; then msg_done "All anti-abuse protections enabled!"
+    else msg_err "Some protections could not be enabled"; fi
     tui_pause
 }

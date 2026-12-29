@@ -1,131 +1,120 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Fortify — Module Template
+# Fortify — Module template
 # ──────────────────────────────────────────────────────────
-# To create a new module:
-#   1. Copy this file:  cp _template.sh myproto.sh
-#   2. Replace all "template" with your module name (must match filename)
-#   3. Implement all REQUIRED functions
-#   4. Optionally implement OPTIONAL functions
-#   5. Drop the file in modules/ — Fortify auto-discovers it
+# This file is a small working module. To make your own:
+#   1. cp modules/_template.sh modules/myproto.sh
+#   2. Replace "template" with "myproto" everywhere (it must match the file name)
+#   3. Change the functions below. Files that begin with "_" are not loaded; yours is found by itself.
 #
-# NAMING CONVENTION: All functions MUST be prefixed with the filename
-#   e.g., for wireguard.sh → wireguard_name(), wireguard_detect(), etc.
+# Good to know
+#   - All functions and variables of all modules share one shell: begin their names with your module name.
+#   - The code runs with "set -euo pipefail": use x=$((x + 1)), not ((x++)), and "cmd || true" where a
+#     command may fail.
+#   - score, findings, info and detect run at every start: keep them fast and never change anything there.
+#   - Check what is really active on the server, not what you wrote into a file.
+#   - A change that can cut off users gets a question first (tui_confirm).
+#   - Firewall rules go through fw_* (core/firewall.sh) with a "fortify-<module>" tag.
+#   - Every change must respect --dry-run: fw_* and config_swap do; guard your own with dry_run_guard.
 # ──────────────────────────────────────────────────────────
 
-# ── REQUIRED: Module metadata ───────────────────────────────
+TEMPLATE_CONFIG="${TEMPLATE_CONFIG:-/etc/myproto/config.conf}"
+TEMPLATE_SERVICE="myproto"
 
-template_name() {
-    # Return human-readable name (shown in TUI)
-    echo "Template"
-}
+# ── REQUIRED: name and one-line description ─────────────────
 
-template_describe() {
-    # Return one-line description (shown in menu)
-    echo "Template module — copy me to create a new module"
-}
+template_name()     { echo "Template"; }
+template_describe() { echo "What this module protects, in a few words"; }
 
-# ── REQUIRED: Detection ─────────────────────────────────────
+# ── REQUIRED: is the service on this server? (0 = yes) ──────
 
 template_detect() {
-    # Return 0 if this service/protocol is found on the system
-    # Return 1 if not found
-    # This should be fast — called during startup scan
-    return 1
+    [[ -f "$TEMPLATE_CONFIG" ]]
 }
+
+# ── REQUIRED: one line for the dashboard ────────────────────
 
 template_info() {
-    # Print status info for the dashboard (version, config path, etc.)
-    # Use tui_status_line or tui_tree_item from core/tui.sh
-    tui_status_line "Template" "not configured" "neutral"
+    if service_is_active "$TEMPLATE_SERVICE"; then echo "Template (running)"
+    else echo "Template (stopped)"; fi
 }
 
-# ── REQUIRED: Security scoring ──────────────────────────────
+# ── REQUIRED: 0 (open) to 100 (hardened) ────────────────────
 
 template_score() {
-    # Echo an integer 0-100 representing security posture
-    # 100 = fully hardened, 0 = completely exposed
     local score=100
-
-    # Example checks:
-    # [[ some_check_fails ]] && ((score -= 20))
-
+    _template_debug_is_on && score=$((score - 20))
+    [[ -n "$(find "$TEMPLATE_CONFIG" -perm /077 2>/dev/null)" ]] && score=$((score - 30))
     echo "$score"
 }
 
-template_findings() {
-    # Print findings, one per line, prefixed with severity:
-    #   CRITICAL: <message>   — red, major vulnerability
-    #   WARN: <message>       — yellow, should fix
-    #   OK: <message>         — green, good practice confirmed
-    #
-    # These are aggregated by the scorer for the dashboard
+# ── REQUIRED: one finding per line ──────────────────────────
+# CRITICAL:text (red)   WARN:text (yellow)   OK:text (green)
 
-    echo "OK:Template module is loaded"
+template_findings() {
+    if [[ -n "$(find "$TEMPLATE_CONFIG" -perm /077 2>/dev/null)" ]]; then echo "CRITICAL:Template: other users can read the config"
+    else echo "OK:Template: config is private"; fi
+    if _template_debug_is_on; then echo "WARN:Template: debug mode is on"; fi
 }
 
-# ── REQUIRED: Interactive menu ──────────────────────────────
+# ── REQUIRED: the menu ──────────────────────────────────────
 
 template_menu() {
-    # Display the interactive submenu for this module
-    # Use tui_menu, tui_confirm, tui_prompt from core/tui.sh
-    # Use fw_* functions from core/firewall.sh for firewall changes
-    # Use backup_before_change from core/backup.sh before modifying configs
-
-    local opts=("Option 1" "Option 2" "Back")
-    local descs=("Does something" "Does something else" "Return to main menu")
-
+    local opts descs
     while true; do
-        if tui_menu "Template Security" opts descs; then
-            case $MENU_RESULT in
-                0) msg_info "Option 1 selected" ; tui_pause ;;
-                1) msg_info "Option 2 selected" ; tui_pause ;;
-                2) return ;;
-            esac
-        else
-            return
-        fi
+        opts=("Turn off debug mode" "Make the config private" "Back")
+        descs=("$(_template_debug_is_on && echo "on now" || echo "off")" "Only root can read ${TEMPLATE_CONFIG}" "Return to main menu")
+        tui_menu "Template" opts descs || return 0
+        case "$MENU_RESULT" in
+            0) if tui_confirm "Turn off debug mode? (restarts the service)"; then _template_debug_off || true; fi; tui_pause ;;
+            1) _template_make_private || true; tui_pause ;;
+            *) return 0 ;;
+        esac
     done
 }
 
-# ── OPTIONAL: Profile support ───────────────────────────────
+# ── OPTIONAL: profiles ──────────────────────────────────────
+# $1 = profile file. Its [template] section holds "key=value" lines.
+# Return 1 when something could not be applied. Do not ask questions here.
 
 template_apply_profile() {
-    # Apply settings from a profile file
-    # $1 = path to profile .conf file
-    # Parse the [template] section and apply settings
-    local profile_file="$1"
-
-    # Example: read settings from profile
-    # local setting=$(sed -n '/^\[template\]/,/^\[/p' "$profile_file" | grep '^some_key=' | cut -d= -f2-)
-    :
+    local section failed=0
+    section=$(_profile_section "$1" template)
+    if _profile_is "$section" debug no; then _template_debug_off || failed=1; fi
+    if _profile_is "$section" private_config yes; then _template_make_private || failed=1; fi
+    return "$failed"
 }
 
-# ── OPTIONAL: Scoring weight ──────────────────────────────
+# ── OPTIONAL: weight in the total score (1-100, default 10) ─
 
-template_weight() {
-    # Return an integer 1-100 representing this module's importance
-    # in the overall score calculation. Higher = more weight.
-    # If not defined, the scorer uses a built-in default (typically 10).
-    echo "10"
+template_weight() { echo "10"; }
+
+# ── OPTIONAL: files for backups, one path per line ──────────
+
+template_backup_paths() { echo "$TEMPLATE_CONFIG"; }
+
+# ── OPTIONAL: runs after a restore of those files ───────────
+
+template_after_restore() { service_restart_verified "$TEMPLATE_SERVICE"; }
+
+# ── Own helpers: "_<module>_..." ────────────────────────────
+
+_template_debug_is_on() { grep -Eq '^[[:space:]]*debug[[:space:]]*=[[:space:]]*(1|yes|true|on)' "$TEMPLATE_CONFIG" 2>/dev/null; }
+
+_template_debug_off() {
+    _template_debug_is_on || { msg_ok "Debug mode is already off"; return 0; }
+    local new
+    new=$(umask 077; mktemp) || return 1
+    sed -E 's/^([[:space:]]*debug[[:space:]]*=).*/\1 off/' "$TEMPLATE_CONFIG" > "$new" || { rm -f "$new"; return 1; }
+    # Backup, replace, restart; the old file comes back if the service does not start
+    config_swap template "$TEMPLATE_CONFIG" "$new" service_restart_verified "$TEMPLATE_SERVICE" || return 1
+    msg_done "Debug mode is off"
 }
 
-# ── OPTIONAL: Deployment ───────────────────────────────────
-
-template_deploy() {
-    # Deploy this service from scratch
-    # Called when detect() returns false and user selects "Deploy"
-    # Use helpers from core/deployer.sh: _deploy_download, _deploy_ensure_pkg,
-    # _deploy_create_systemd_unit, _deploy_arch
-    msg_info "Template deploy — not implemented"
-    return 1
+_template_make_private() {
+    if dry_run_guard "chmod 600 ${TEMPLATE_CONFIG}"; then return 0; fi
+    chmod 600 "$TEMPLATE_CONFIG" || return 1
+    msg_done "Only root can read the config"
 }
 
-# ── OPTIONAL: Backup integration ───────────────────────────
-
-template_backup_paths() {
-    # Echo list of file paths this module manages
-    # These will be included in backups
-    # echo "/etc/some/config.json"
-    :
-}
+# A new service for the Deploy menu is added in run_deploy_menu() (fortify.sh) and core/deployer.sh.

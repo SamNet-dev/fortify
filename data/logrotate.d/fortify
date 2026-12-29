@@ -6,5 +6,5 @@
     missingok
     notifempty
     maxsize 10M
-    create 640 root root
+    create 600 root root
 }

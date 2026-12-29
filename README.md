@@ -3,7 +3,7 @@
   <p align="center"><strong>Harden everything. Trust nothing.</strong></p>
   <p align="center">Universal security hardener for proxy & VPN servers</p>
   <p align="center">
-    <img src="https://img.shields.io/badge/version-0.9-blue" alt="Version">
+    <img src="https://img.shields.io/badge/version-1.0-blue" alt="Version">
     <img src="https://img.shields.io/badge/license-MIT-green" alt="License">
     <img src="https://img.shields.io/badge/platform-Linux-lightgrey" alt="Platform">
     <img src="https://img.shields.io/badge/bash-4.4%2B-orange" alt="Bash">
@@ -12,163 +12,193 @@
 
 ---
 
-Fortify automatically **detects** proxy and VPN services running on your server, **scores** their security posture (0–100, A+ to F), and **hardens** them with one-click profiles or granular manual controls.
+Fortify **detects** the proxy and VPN services on your server, **scores** how well they are protected (0–100, A+ to F), and **hardens** them with ready-made profiles or one setting at a time.
 
-> 💡 **Best practice:** Install your proxy/VPN backend first using its official installer, then run `fortify` to harden it. The built-in Deploy menu is available for quick setup if needed.
+> 💡 **Best practice:** install your proxy or VPN backend first with its official installer, then run `fortify` to harden it. The Deploy menu is there for a quick setup.
 
 ---
 
 ## 🚀 Quick Install
 
 ```bash
-bash <(curl -sL https://github.com/SamNet-dev/fortify/raw/main/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/SamNet-dev/fortify/main/install.sh)
 ```
 
-Then just run:
+Then run:
 
 ```bash
 fortify
 ```
 
+Nothing on your server changes until you choose something in the menu. To see what a profile would do first:
+
+```bash
+fortify --profile paranoid --dry-run
+```
+
 ---
 
-## 📋 What It Does
-
-Fortify scans your server, detects running services, and presents an interactive TUI dashboard:
+## 📋 What It Looks Like
 
 ```
-  ⚡ Fortify v0.9
-  Harden everything. Trust nothing.
-  by Sam — SamNet Technologies
-
-  Detected Services:
-  ├── ✓ Anti-Abuse (SMTP torrent)
-  ├── ✓ Firewall (nftables) 3 ports open
-  ├── ✓ hysteria2 v2.7.1 (running)
-  ├── ✓ SSH :2222 key-only
-  ├── ✓ WireGuard wg0 (3 peers)
-  └── ✓ Xray v26.2.6 (running)
-
-  Security Score: ████████████████░░░░ 82/100  [A]
+╔══════════════════════════════════════════════════════════════════╗
+║  ⚡ Fortify v1.0  Harden everything. Trust nothing.              ║
+║  by Sam — SamNet Technologies                                    ║
+╠══════════════════════════════════════════════════════════════════╣
+║  [1] ✓ 100  Firewall (nftables) 1 ports open                     ║
+║  [2] ⚠  50  SSH :22 (default!) password-auth                     ║
+║                                                                  ║
+║  Security Score: ███████████████░░░░░ 79/100  [B]                ║
+║  ┌──────────────────────────────────────────────────────────┐    ║
+║  │ ✗ SSH password authentication enabled (brute-force risk) │    ║
+║  │ ⚠ SSH using default port 22 (easy target for scanners)   │    ║
+║  │ ✓ Firewall active (nft)                                  │    ║
+║  └──────────────────────────────────────────────────────────┘    ║
+╠══════════════════════════════════════════════════════════════════╣
+║  [d] Deploy  [p] Profile  [b] Backup  [n] Notify                 ║
+║  [u] Update  [r] Rescan   [h] Help    [q] Quit                   ║
+╚══════════════════════════════════════════════════════════════════╝
 ```
 
 ---
 
 ## 🛡️ Supported Backends
 
-| Backend | Detection | Hardening | Deploy |
-|---------|-----------|-----------|--------|
-| 🔷 **Xray** (VLESS/VMess/Trojan) | ✅ Auto | ✅ Geo-block, port block, sniffing, routing | ✅ Core, 3X-UI, Marzban |
-| 🟢 **WireGuard** | ✅ Auto | ✅ PresharedKey audit, permissions, peer review | ✅ Full setup |
-| 🟡 **sing-box** | ✅ Auto | ✅ Route rules, geo-IP, protocol blocking | ✅ Latest release |
-| 🔵 **Hysteria 2** | ✅ Auto | ✅ TLS check, SMTP block, firewall | ✅ Official installer |
-| 🟠 **OpenVPN** | ✅ Auto | ✅ TLS-crypt, cipher hardening, DPI protection | ✅ Server setup |
-| 🟣 **DNSTT** | ✅ Auto | ✅ Rate limiting, connection limits, SMTP block | 📘 Via dnstm-setup |
-| 🔐 **SSH** | ✅ Always | ✅ Key-only auth, fail2ban, cipher hardening | — |
-| 🧱 **Firewall** | ✅ Always | ✅ nftables/iptables, dual-stack IPv4+IPv6 | — |
+| Backend | Hardening | Deploy |
+|---------|-----------|--------|
+| 🔷 **Xray** — standalone, 3X-UI, Marzban | Geo-blocking, port blocking, BitTorrent, private IPs, ads, sniffing | ✅ VLESS + REALITY, 3X-UI, Marzban |
+| 🟡 **sing-box** 1.8 and newer | Route rules, geo-blocking, BitTorrent, private IPs, sniffing | ✅ VLESS + REALITY |
+| 🔵 **Hysteria 2** | TLS and password check, ACL for private IPs, SMTP | ✅ With ACME or a self-signed certificate |
+| 🟢 **WireGuard** | PresharedKeys, file permissions, peer review, add a client | ✅ With NAT and a first client |
+| 🟠 **OpenVPN** | tls-crypt, ciphers, client isolation, DNS leaks | ✅ Through [openvpn-install](https://github.com/angristan/openvpn-install) |
+| 🟣 **DNSTT** | SMTP block, closes the open SOCKS port, service check | ✅ Through [dnstm-setup](https://github.com/SamNet-dev/dnstm-setup) |
+| 🔐 **SSH** | Key-only login, root login, port, algorithms, fail2ban | — |
+| 🧱 **Firewall** | nftables or iptables, IPv4 and IPv6 | — |
+
+**View only:** Hiddify, and Xray or sing-box configs that are split over several files. Fortify scores them but does not change them.
 
 ---
 
 ## 🎯 Key Features
 
-### 🔍 Auto-Detection
-Fortify scans for installed services on every launch — no configuration needed. Install a backend, run `fortify`, and it appears immediately.
-
 ### 📊 Security Scoring
-Each module gets a score (0–100) based on its security posture. The overall score combines all modules into a single grade:
+| Score | Grade |
+|-------|-------|
+| 90–100 | **A+** |
+| 80–89 | **A** |
+| 70–79 | **B** |
+| 60–69 | **C** |
+| 40–59 | **D** |
+| 0–39 | **F** |
 
-| Grade | Score | Meaning |
-|-------|-------|---------|
-| **A+** | 95–100 | Hardened |
-| **A** | 85–94 | Strong |
-| **B** | 70–84 | Good |
-| **C** | 50–69 | Needs work |
-| **D** | 30–49 | Weak |
-| **F** | 0–29 | Critical |
+The score comes from what is really active (`sshd -T`, the loaded firewall rules, the running config), not from what Fortify once wrote.
 
-### 🛡️ One-Click Profiles
+### 🎯 Security Profiles
+| Profile | For |
+|---------|-----|
+| `paranoid` | Maximum lockdown |
+| `public-share` | Configs that you share publicly |
+| `reseller` | Many users: anti-abuse first |
+| `private-use` | You and your friends |
 
-Apply a full hardening profile with one command:
+Your own profile: copy one of the files in `/opt/fortify/profiles/` to a new name. Updates keep it.
 
-```bash
-fortify --profile paranoid
-```
+### 🧱 Anti-Abuse
+- **SMTP blocking** — stops spam from your server (ports 25, 465, 587)
+- **BitTorrent blocking** — known ports for the whole server, by protocol inside Xray and sing-box. Matching packet contents is available with iptables only. Encrypted torrents cannot be recognised by anyone.
+- **Rate limit and connection limit** per IP address
+- **Block list and allow list** — single addresses or ranges
 
-Available profiles:
+### 🌍 Geo-Blocking (Xray and sing-box)
+Blocks **destinations** in a country: users of your proxy cannot open sites there. It does not stop people in that country from connecting to your server. Any two-letter country code works.
 
-| Profile | Description |
-|---------|-------------|
-| `paranoid` | Maximum security — blocks everything unnecessary |
-| `public-share` | Balanced for shared/public VPN servers |
-| `minimal` | Light touch — essentials only |
+### 🔐 SSH
+- Key-only login, only after Fortify has found an admin account whose key really works
+- Port change with a test: if you do not confirm that you can log in on the new port, the old one comes back
+- Weak ciphers, MACs and key exchanges off (on AlmaLinux 8 the crypto policy of the system decides)
+- fail2ban jail that follows your port
 
-### 🧱 Anti-Abuse Protection
-- **SMTP blocking** — prevent spam (ports 25, 465, 587)
-- **Torrent blocking** — port-based + deep packet inspection (DPI)
-- **Rate limiting** — per-IP SYN flood protection
-- **Connection limits** — cap concurrent connections
-- **IP blocking/whitelisting** — single IPs or CIDR ranges
+### 🔥 Firewall
+- Own nftables table (`inet fortify`) or own iptables chains, so Docker, fail2ban, ufw and firewalld keep their rules
+- When ufw or firewalld is active, ports that Fortify opens are opened there too
+- Rules come back after a reboot
 
-### 🌍 Xray Geo-Blocking
-Block traffic by country using Xray's GeoIP database:
-- Preset list: China, Russia, North Korea, Syria, Cuba, Venezuela, Belarus, Myanmar
-- Custom country codes: add any 2-letter ISO code (e.g., `TR`, `DE`, `PK`)
-
-### 🔒 SSH Hardening
-- Disable password authentication (key-only)
-- Change SSH port with automatic firewall update
-- MaxAuthTries enforcement (minimum 4 — prevents lockout)
-- fail2ban setup with Fortify-managed jail
-- Cipher/KexAlgorithm hardening
-- **Lockout prevention:** SSH access rule is always preserved in the firewall, even after flush
-
-### 🔥 Firewall Management
-- Dual-stack: IPv4 + IPv6
-- Supports **nftables** and **iptables** (auto-detected)
-- Tagged rules for clean management (`fortify-*` comments)
-- Persistent across reboot via systemd service
-- SYN flood protection, invalid packet dropping, ICMP rate limiting
-
-### 💾 Backup & Restore
-- Automatic backup before every change
-- Checksum verification (SHA256)
-- Named backups with timestamps
-- Restore any previous state
+### 💾 Backups
+- Before every change, with checksums
+- `fortify --list-backups`, `fortify --restore <name>`
+- A service that does not start with a new config gets its old config back
 
 ### 📬 Notifications
-- **Telegram** — bot token + chat ID
-- **Discord** — webhook URL
-- **Custom webhook** — any HTTP endpoint
+Telegram, Discord, or any webhook.
 
 ---
 
-## 💻 CLI Usage
+## 💻 Command Line
 
 ```bash
-# Interactive TUI
-fortify
+fortify                          # menu
+fortify --scan                   # score and findings
+fortify --status                 # one line for monitoring
+fortify --json                   # report for scripts
+fortify --verify                 # are the firewall rules, SSH config and fail2ban in order?
 
-# Quick security scan
-fortify --scan
+fortify --profile public-share   # apply a profile
+fortify --harden-all             # same as --profile paranoid
+fortify --profile paranoid --dry-run   # only show what would change
 
-# One-line status (great for monitoring)
-fortify --status
-# Output: fortify score=82 grade=A modules=8
+fortify --deploy                 # install a new backend (needs a terminal)
+fortify --backup                 # back up all configs
+fortify --list-backups
+fortify --restore <name>
 
-# JSON report (for automation)
-fortify --json
+fortify --update                 # Fortify and the geo-databases
+fortify --update-geodat          # only the geo-databases
+fortify --uninstall
+```
 
-# Apply hardening profile
-fortify --profile paranoid
+`fortify --uninstall` removes the firewall rules, scheduled jobs and program files. It asks whether to keep the SSH hardening. Your backups always stay.
 
-# Deploy a new backend
-fortify --deploy
+---
 
-# Backup all configs
-fortify --backup
+## 🔒 How Fortify Avoids Locking You Out
 
-# Show version
-fortify --version
+- The SSH port is always allowed, before every limit and block rule, also after a flush
+- Password login is only switched off when an admin account has a key that sshd would accept, with the settings that apply to that account
+- `MaxAuthTries` never goes below 4
+- A new SSH config is tested with `sshd -t` before it is loaded, and existing sessions stay open
+- After every SSH change Fortify checks again that you and the other admins can still log in, and takes the change back if not
+- A restored SSH config that does not answer is undone
+- Ctrl-C or a lost connection cannot stop a change halfway
+
+No tool can promise that nothing goes wrong. Keep a second session or your provider's console open when you change SSH.
+
+---
+
+## 🖥️ Requirements
+
+- A Linux server with `root` access and Bash 4.4 or newer
+- systemd is needed for Deploy. The rest also works with OpenRC, with less testing.
+- Missing tools (`jq`, `nftables`, `fail2ban`, …) are installed when they are needed
+
+**Tested on:** Ubuntu 20.04, 22.04, 24.04 and 26.04 · Debian 12 and 13 · AlmaLinux 8 and 9 · Fedora 41
+
+---
+
+## 🧪 Tests
+
+The tests change the firewall, SSH and services of the machine they run on. **Use a throwaway VM or container.** Only `unit_test.sh` is safe anywhere.
+
+```bash
+bash tests/unit_test.sh
+export FORTIFY_TEST_SANDBOX=1          # "yes, this machine can be thrown away"
+bash tests/cli_test.sh                 # commands, dry-run, notifications
+bash tests/firewall_test.sh            # real packets; FW=iptables for the other backend
+bash tests/ssh_test.sh                 # real logins
+bash tests/xray_test.sh                # also: singbox, hysteria, wireguard, openvpn
+bash tests/deploy_test.sh xray         # installs a backend and connects a client to it
+bash tests/install_test.sh             # install, update, uninstall
+bash tests/reboot_test.sh prepare      # reboot, then: reboot_test.sh check
+python3 tests/tui_test.py basic        # every menu through a real terminal
 ```
 
 ---
@@ -176,65 +206,15 @@ fortify --version
 ## 📁 Project Structure
 
 ```
-/opt/fortify/
-├── fortify.sh              # Main entry point + TUI + help pages
-├── install.sh              # Installer
-├── core/
-│   ├── utils.sh            # Shared utilities, validators, logging
-│   ├── tui.sh              # Terminal UI (menus, boxes, colors)
-│   ├── firewall.sh         # nftables/iptables abstraction layer
-│   ├── loader.sh           # Module loader + service scanner
-│   ├── scorer.sh           # Score calculator + grade system
-│   ├── backup.sh           # Backup/restore with checksums
-│   ├── notify.sh           # Telegram/Discord/webhook notifications
-│   ├── deployer.sh         # Backend installers
-│   └── updater.sh          # Self-update mechanism
-├── modules/
-│   ├── antabuse.sh         # Anti-abuse (SMTP, torrent, rate limit)
-│   ├── ssh.sh              # SSH hardening
-│   ├── firewall_mod.sh     # Firewall module (audit, rules)
-│   ├── xray.sh             # Xray/panel security
-│   ├── wireguard.sh        # WireGuard hardening
-│   ├── singbox.sh          # sing-box security
-│   ├── hysteria.sh         # Hysteria 2 hardening
-│   ├── openvpn.sh          # OpenVPN hardening
-│   └── dnstt.sh            # DNSTT security
-└── profiles/
-    ├── paranoid.conf        # Maximum security
-    ├── public-share.conf    # Balanced for shared servers
-    └── minimal.conf         # Light touch
+fortify.sh        Menu, command line, help pages
+install.sh        Installer (also used by updates)
+core/             utils, tui, firewall, backup, loader, scorer, notify, deployer, updater
+modules/          One file per service; _template.sh shows how to add one
+profiles/         Security profiles
+data/             Port lists, geo lists, log rotation
+fail2ban/         Optional fail2ban filter for the Xray access log
+tests/            See above
 ```
-
----
-
-## 🔐 Security Design
-
-### No Lockout Guarantee
-Fortify is designed to **never lock you out** of your server:
-
-- 🔑 SSH port is **always** allowed in the firewall (even after flush)
-- 🔑 MaxAuthTries minimum of **4** enforced (prevents multi-key lockout)
-- 🔑 Password auth only disabled after confirming SSH keys exist
-- 🔑 Root login falls back to `prohibit-password` if no keys found
-- 🔑 Firewall flush automatically re-creates SSH safety rule
-- 🔑 SSH port change updates the safety rule to match
-
-### Tagged Firewall Rules
-Every rule Fortify creates is tagged with a `fortify-*` comment, making cleanup simple and preventing conflicts with other tools (Docker, fail2ban, etc.).
-
-### Non-Destructive
-- Uses a separate `inet fortify` nftables table (never touches system tables)
-- Backs up configs before every change
-- All changes are reversible
-
----
-
-## 🖥️ Requirements
-
-- **OS:** Ubuntu 20.04+, Debian 11+, CentOS 8+, AlmaLinux 8+, Fedora 36+
-- **Bash:** 4.4+
-- **Root access** required
-- **Optional:** `jq` (for Xray/sing-box JSON editing — installed automatically if missing)
 
 ---
 

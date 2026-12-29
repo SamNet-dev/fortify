@@ -4,17 +4,19 @@ set -euo pipefail
 # Telegram, Discord, and generic webhook notification engine
 
 readonly NOTIFY_CONFIG="/etc/fortify/notify.conf"
+readonly NOTIFY_SCORE_FILE="/var/lib/fortify/last-score"
+readonly NOTIFY_SCORE_STEP=5     # report a score that dropped by at least this much
 
 # ── Notification config structure ───────────────────────────
 # /etc/fortify/notify.conf:
+#   NOTIFY_ENABLED=yes
 #   TELEGRAM_BOT_TOKEN=123456:ABC...
 #   TELEGRAM_CHAT_ID=-100123456
 #   DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/...
 #   CUSTOM_WEBHOOK_URL=https://example.com/webhook
-#   NOTIFY_ENABLED=yes
-#   NOTIFY_ON_BLOCK=yes
-#   NOTIFY_ON_ABUSE=yes
-#   NOTIFY_ON_SCORE_DROP=yes
+#   NOTIFY_ON_SCORE_DROP=yes     the score is lower than at the last scan
+#   NOTIFY_ON_PROFILE=yes        a profile was applied
+#   NOTIFY_ON_UPDATE=yes         Fortify or the geo-databases were updated
 
 # ── Load config ─────────────────────────────────────────────
 
@@ -24,269 +26,178 @@ TELEGRAM_CHAT_ID=""
 DISCORD_WEBHOOK_URL=""
 CUSTOM_WEBHOOK_URL=""
 NOTIFY_ENABLED="no"
+NOTIFY_ON_SCORE_DROP="yes"
+NOTIFY_ON_PROFILE="yes"
+NOTIFY_ON_UPDATE="yes"
 
 notify_load_config() {
     [[ $_notify_conf_loaded -eq 1 ]] && return 0
-    if [[ -f "$NOTIFY_CONFIG" ]]; then
-        # Parse key=value safely without sourcing (avoids arbitrary code execution)
-        while IFS='=' read -r key value || [[ -n "$key" ]]; do
-            # Skip comments and empty lines
-            [[ "$key" =~ ^[[:space:]]*# ]] && continue
-            [[ -z "$key" ]] && continue
-            key="${key//[[:space:]]/}"
-            # Trim leading/trailing whitespace (no fork)
-            value="${value#"${value%%[! ]*}"}"
-            value="${value%"${value##*[! ]}"}"
-            case "$key" in
-                TELEGRAM_BOT_TOKEN)   TELEGRAM_BOT_TOKEN="$value" ;;
-                TELEGRAM_CHAT_ID)     TELEGRAM_CHAT_ID="$value" ;;
-                DISCORD_WEBHOOK_URL)  DISCORD_WEBHOOK_URL="$value" ;;
-                CUSTOM_WEBHOOK_URL)   CUSTOM_WEBHOOK_URL="$value" ;;
-                NOTIFY_ENABLED)       NOTIFY_ENABLED="$value" ;;
-            esac
-        done < "$NOTIFY_CONFIG"
-        _notify_conf_loaded=1
+    _notify_conf_loaded=1
+    [[ -f "$NOTIFY_CONFIG" ]] || return 0
 
-        # Enforce restrictive permissions on credential file
-        local _perms
-        _perms=$(stat -c '%a' "$NOTIFY_CONFIG" 2>/dev/null || stat -f '%Lp' "$NOTIFY_CONFIG" 2>/dev/null || echo "")
-        if [[ -n "$_perms" && "$_perms" != "600" ]]; then
-            chmod 600 "$NOTIFY_CONFIG" 2>/dev/null || log_warn "Could not restrict permissions on ${NOTIFY_CONFIG}"
-        fi
+    # The file holds credentials
+    if [[ "$(stat -c '%a' "$NOTIFY_CONFIG" 2>/dev/null)" != "600" ]]; then
+        chmod 600 "$NOTIFY_CONFIG" 2>/dev/null || log_warn "Could not restrict permissions on ${NOTIFY_CONFIG}"
     fi
+
+    # Parse key=value safely without sourcing (avoids arbitrary code execution)
+    local line key value
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" == *=* && ! "$line" =~ ^[[:space:]]*# ]] || continue
+        key="${line%%=*}"; key="${key//[[:space:]]/}"
+        value="${line#*=}"; value="${value//$'\r'/}"
+        value="${value#"${value%%[![:space:]]*}"}"
+        value="${value%"${value##*[![:space:]]}"}"
+        case "$key" in
+            TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID|DISCORD_WEBHOOK_URL|CUSTOM_WEBHOOK_URL|NOTIFY_ENABLED|NOTIFY_ON_SCORE_DROP|NOTIFY_ON_PROFILE|NOTIFY_ON_UPDATE)
+                printf -v "$key" '%s' "$value" ;;
+        esac
+    done < "$NOTIFY_CONFIG"
+    return 0
 }
 
 # ── Check if notifications are configured ───────────────────
 
-notify_is_configured() {
+# Names of the channels that are set up
+_notify_channels() {
     notify_load_config
-    [[ "$NOTIFY_ENABLED" == "yes" ]] && {
-        [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]] || \
-        [[ -n "$DISCORD_WEBHOOK_URL" ]] || \
-        [[ -n "$CUSTOM_WEBHOOK_URL" ]]
-    }
+    [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]] && echo telegram
+    [[ -n "$DISCORD_WEBHOOK_URL" ]] && echo discord
+    [[ -n "$CUSTOM_WEBHOOK_URL" ]] && echo webhook
+    return 0
 }
 
-# ── Send notification to all configured channels ────────────
-
-notify_send() {
-    local title="$1"
-    local message="$2"
-    local severity="${3:-info}"  # info, warn, critical
-
+notify_is_configured() {
     notify_load_config
-    [[ "$NOTIFY_ENABLED" != "yes" ]] && return
+    [[ "$NOTIFY_ENABLED" == "yes" && -n "$(_notify_channels)" ]]
+}
 
-    local emoji
-    case "$severity" in
-        critical) emoji="🚨" ;;
-        warn)     emoji="⚠️" ;;
-        success)  emoji="✅" ;;
-        *)        emoji="ℹ️" ;;
-    esac
+# ── Send ────────────────────────────────────────────────────
 
-    # Cache hostname and timestamp (avoid repeated forks)
-    local _host _ts
-    _host=$(hostname)
-    _ts=$(date '+%Y-%m-%d %H:%M:%S')
-    local full_msg="${emoji} *Fortify — ${title}*\n${message}\n\n_Server: ${_host}_\n_Time: ${_ts}_"
+# Send to all channels in the background, so a slow server never blocks Fortify
+# notify_send <title> <message> [info|warn|critical|success]
+notify_send() {
+    local title="$1" message="$2" severity="${3:-info}" channel
+    notify_is_configured || return 0
+    is_dry_run && return 0
+    for channel in $(_notify_channels); do
+        # Close everything we inherited: an open pipe or lock would keep others waiting
+        ( trap - INT TERM HUP EXIT; _notify_with_retry "$channel" "$title" "$message" "$severity" ) </dev/null &>/dev/null 9>&- &
+    done
+    return 0
+}
 
-    # Send to all configured channels (in background with retry, don't block)
-    if [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]]; then
-        _notify_with_retry _notify_telegram "$full_msg" &
+# Same, but only when the user wants this kind of event: notify_event <config key> <title> <message> [severity]
+notify_event() {
+    local wanted="$1"; shift
+    notify_load_config
+    [[ "${!wanted:-yes}" == "yes" ]] || return 0
+    notify_send "$@"
+}
+
+# Compare with the previous scan. Run `fortify --status` from cron to get this as an alert.
+notify_score_change() {
+    is_dry_run && return 0
+    local now last=""
+    [[ ${#MODULE_SCORES[@]} -gt 0 ]] || return 0
+    now=$(calculate_overall_score)
+    [[ -f "$NOTIFY_SCORE_FILE" ]] && last=$(cat "$NOTIFY_SCORE_FILE" 2>/dev/null || true)
+    [[ "$now" == "$last" ]] && return 0
+    ( umask 077; echo "$now" > "$NOTIFY_SCORE_FILE" ) 2>/dev/null || return 0
+    if [[ "$last" =~ ^[0-9]{1,3}$ ]] && (( now <= last - NOTIFY_SCORE_STEP )); then
+        notify_event NOTIFY_ON_SCORE_DROP "Security score dropped" \
+            "The security score went from ${last} to ${now} (grade $(get_grade "$now")). Run 'fortify --scan' to see why." "warn"
     fi
-
-    if [[ -n "$DISCORD_WEBHOOK_URL" ]]; then
-        _notify_with_retry _notify_discord "$title" "$message" "$severity" "$_host" "$_ts" &
-    fi
-
-    if [[ -n "$CUSTOM_WEBHOOK_URL" ]]; then
-        _notify_with_retry _notify_webhook "$title" "$message" "$severity" "$_host" "$_ts" &
-    fi
-
-    log_info "Notification sent: [${severity}] ${title}"
+    return 0
 }
 
 # ── Retry wrapper ──────────────────────────────────────────
+# _notify_with_retry <channel> <title> <message> <severity>
 _notify_with_retry() {
-    local func="$1"; shift
-    local attempt _delay="${FORTIFY_NOTIFY_RETRY_DELAY:-2}"
+    local channel="$1" attempt delay="${FORTIFY_NOTIFY_RETRY_DELAY:-2}"
     for (( attempt=1; attempt<=FORTIFY_NOTIFY_RETRIES; attempt++ )); do
-        if "$func" "$@"; then
+        if "_notify_${channel}" "${@:2}"; then
+            log_info "Notification delivered (${channel}): ${2}"
             return 0
         fi
         if [[ $attempt -lt $FORTIFY_NOTIFY_RETRIES ]]; then
-            sleep "$_delay"
-            _delay=$((_delay * 2))  # Exponential backoff
+            sleep "$delay"
+            delay=$((delay * 2))  # Exponential backoff
         fi
     done
-    log_warn "Notification failed after ${FORTIFY_NOTIFY_RETRIES} attempts: ${func}"
+    log_warn "Notification failed after ${FORTIFY_NOTIFY_RETRIES} attempts (${channel}): ${2}"
     return 1
 }
 
-# ── Telegram ────────────────────────────────────────────────
-
-_notify_telegram() {
-    local text="$1"
-    # Use curl config file to avoid exposing bot token in /proc/*/cmdline
-    local curl_cfg
-    curl_cfg=$(umask 077 && mktemp)
-    chmod 600 "$curl_cfg"
-    printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TELEGRAM_BOT_TOKEN" > "$curl_cfg"
-
-    local payload
-    if json_has_jq; then
-        payload=$(jq -nc --arg chat "$TELEGRAM_CHAT_ID" --arg text "$text" \
-            '{"chat_id": $chat, "text": $text, "parse_mode": "Markdown"}')
-    else
-        payload=$(printf '{"chat_id":"%s","text":"%s","parse_mode":"Markdown"}' \
-            "$TELEGRAM_CHAT_ID" \
-            "$(printf '%s' "$text" | sed 's/\\/\\\\/g; s/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')")
-    fi
-
-    curl -s -X POST -K "$curl_cfg" \
-        -H "Content-Type: application/json" \
-        -d "$payload" \
-        --max-time "${FORTIFY_CURL_TIMEOUT}" \
-        &>/dev/null || log_warn "Telegram notification failed"
-    rm -f "$curl_cfg"
+# Quote text as a JSON string (works without jq)
+_json_string() {
+    local s="$1"
+    s="${s//\\/\\\\}"; s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"; s="${s//$'\t'/\\t}"; s="${s//$'\r'/\\r}"
+    printf '"%s"' "$(printf '%s' "$s" | tr -d '\000-\037')"
 }
 
-# Test telegram connection
-notify_test_telegram() {
-    # Use curl config file to avoid exposing bot token in /proc/*/cmdline
-    local curl_cfg
-    curl_cfg=$(umask 077 && mktemp)
-    chmod 600 "$curl_cfg"
-    printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TELEGRAM_BOT_TOKEN" > "$curl_cfg"
-    local response
-    response=$(curl -s -X POST -K "$curl_cfg" \
-        -d "chat_id=${TELEGRAM_CHAT_ID}" \
-        -d "text=$(printf '%s' "🛡 *Fortify v${FORTIFY_VERSION}* — Connected!
-
-Your server is now linked to Fortify notifications.
-
-*Available alerts:*
-  • Security score changes
-  • Profile applications
-  • Self-update status
-  • Geo-database updates
-
-*Commands:*
-  \`fortify --scan\`     Quick security scan
-  \`fortify --status\`   One-line monitoring
-  \`fortify --json\`     JSON report
-  \`fortify --profile\`  Apply hardening
-
-*Server:* $(hostname)
-*Score:* $(fortify --status 2>/dev/null | grep -oE 'score=[0-9]+' || echo 'N/A')
-
-_by Sam — SamNet Technologies_")" \
-        -d "parse_mode=Markdown" \
-        --max-time "${FORTIFY_CURL_TIMEOUT}" 2>&1)
-    rm -f "$curl_cfg"
-
-    if echo "$response" | grep -q '"ok":true'; then
-        return 0
-    else
-        log_error "Telegram test failed: ${response}"
+# POST JSON (stdin). The URL holds a secret, so it goes through a config on a file
+# descriptor and never shows up in the process list. Only 2xx means delivered: a redirect
+# (for example http → https) does not carry the message on.
+_notify_post() {
+    local url="$1" out
+    has_cmd curl || { log_warn "Notifications need curl"; return 1; }
+    url="${url//\\/\\\\}"; url="${url//\"/\\\"}"
+    if ! out=$(curl -sS -X POST -K <(printf 'url = "%s"\n' "$url") -H "Content-Type: application/json" \
+        --data-binary @- --max-time "${FORTIFY_CURL_TIMEOUT}" -o /dev/null -w 'HTTP %{http_code}' 2>&1) || [[ "$out" != *"HTTP 2"[0-9][0-9] ]]; then
+        log_warn "Notification request failed: ${out}"
         return 1
     fi
 }
 
-# ── Discord ─────────────────────────────────────────────────
+# ── Channels: <title> <message> <severity> ──────────────────
 
-_notify_discord() {
-    local title="$1"
-    local message="$2"
-    local severity="$3"
-    local _host="${4:-$(hostname)}"
-    local _ts="${5:-$(date '+%Y-%m-%d %H:%M:%S')}"
-
-    local color
-    case "$severity" in
-        critical) color=15158332 ;;  # red
-        warn)     color=15844367 ;;  # orange
-        success)  color=3066993 ;;   # green
-        *)        color=3447003 ;;   # blue
-    esac
-
-    local payload
-    if has_cmd jq; then
-        payload=$(jq -cn \
-            --arg title "Fortify — ${title}" \
-            --arg desc "$message" \
-            --argjson color "$color" \
-            --arg footer "${_host} | ${_ts}" \
-            '{embeds: [{title: $title, description: $desc, color: $color, footer: {text: $footer}}]}')
-    else
-        # Fallback: escape backslashes, quotes, and newlines for valid JSON
-        local safe_title safe_msg safe_hostname
-        safe_title="${title//\\/\\\\}"; safe_title="${safe_title//\"/\\\"}"; safe_title="${safe_title//$'\n'/\\n}"
-        safe_msg="${message//\\/\\\\}"; safe_msg="${safe_msg//\"/\\\"}"; safe_msg="${safe_msg//$'\n'/\\n}"
-        safe_hostname="${_host//\\/\\\\}"; safe_hostname="${safe_hostname//\"/\\\"}"
-        payload="{\"embeds\":[{\"title\":\"Fortify \u2014 ${safe_title}\",\"description\":\"${safe_msg}\",\"color\":${color},\"footer\":{\"text\":\"${safe_hostname} | ${_ts}\"}}]}"
-    fi
-
-    curl -s -X POST "$DISCORD_WEBHOOK_URL" \
-        -H "Content-Type: application/json" \
-        -d "$payload" \
-        --max-time "${FORTIFY_CURL_TIMEOUT}" \
-        &>/dev/null || log_warn "Discord notification failed"
+_notify_telegram() {
+    local icon="ℹ️" text
+    case "$3" in critical) icon="🚨" ;; warn) icon="⚠️" ;; success) icon="✅" ;; esac
+    # Plain text: Markdown breaks on every "_" in a host name
+    text="${icon} Fortify — ${1}"$'\n\n'"${2}"$'\n\n'"Server: $(_hostname)"$'\n'"Time: $(date '+%Y-%m-%d %H:%M:%S')"
+    printf '{"chat_id":%s,"text":%s}' "$(_json_string "$TELEGRAM_CHAT_ID")" "$(_json_string "${text:0:4000}")" | \
+        _notify_post "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage"
 }
 
-# ── Generic webhook ─────────────────────────────────────────
+_notify_discord() {
+    local color=3447003   # blue
+    case "$3" in critical) color=15158332 ;; warn) color=15844367 ;; success) color=3066993 ;; esac
+    printf '{"embeds":[{"title":%s,"description":%s,"color":%d,"footer":{"text":%s}}]}' \
+        "$(_json_string "Fortify — ${1:0:200}")" "$(_json_string "${2:0:3500}")" "$color" \
+        "$(_json_string "$(_hostname) | $(date '+%Y-%m-%d %H:%M:%S')")" | _notify_post "$DISCORD_WEBHOOK_URL"
+}
 
 _notify_webhook() {
-    local title="$1"
-    local message="$2"
-    local severity="$3"
-    local _host="${4:-$(hostname)}"
-    local _ts="${5:-$(_iso_timestamp)}"
-
-    local payload
-    if has_cmd jq; then
-        payload=$(jq -cn \
-            --arg title "$title" \
-            --arg message "$message" \
-            --arg severity "$severity" \
-            --arg hostname "$_host" \
-            --arg ts "$_ts" \
-            '{source: "fortify", hostname: $hostname, title: $title, message: $message, severity: $severity, timestamp: $ts}')
-    else
-        local safe_title safe_msg safe_hostname
-        safe_title="${title//\\/\\\\}"; safe_title="${safe_title//\"/\\\"}"; safe_title="${safe_title//$'\n'/\\n}"
-        safe_msg="${message//\\/\\\\}"; safe_msg="${safe_msg//\"/\\\"}"; safe_msg="${safe_msg//$'\n'/\\n}"
-        safe_hostname="${_host//\\/\\\\}"; safe_hostname="${safe_hostname//\"/\\\"}"
-        payload="{\"source\":\"fortify\",\"hostname\":\"${safe_hostname}\",\"title\":\"${safe_title}\",\"message\":\"${safe_msg}\",\"severity\":\"${severity}\",\"timestamp\":\"${_ts}\"}"
-    fi
-
-    curl -s -X POST "$CUSTOM_WEBHOOK_URL" \
-        -H "Content-Type: application/json" \
-        -d "$payload" \
-        --max-time "${FORTIFY_CURL_TIMEOUT}" \
-        &>/dev/null || log_warn "Webhook notification failed"
+    printf '{"source":"fortify","hostname":%s,"title":%s,"message":%s,"severity":%s,"timestamp":%s}' \
+        "$(_json_string "$(_hostname)")" "$(_json_string "$1")" "$(_json_string "$2")" \
+        "$(_json_string "$3")" "$(_json_string "$(_iso_timestamp)")" | _notify_post "$CUSTOM_WEBHOOK_URL"
 }
 
 # ── Interactive setup ───────────────────────────────────────
 
 notify_setup_menu() {
     while true; do
+        notify_load_config
+        local toggle="Disable all notifications"
+        [[ "$NOTIFY_ENABLED" == "yes" ]] || toggle="Enable notifications"
         local opts=(
             "Setup Telegram notifications"
             "Setup Discord notifications"
             "Setup custom webhook"
             "Test notifications"
-            "Disable all notifications"
+            "$toggle"
             "View current config"
             "Back"
         )
         local descs=(
-            "$(_notify_tg_status)"
-            "$(_notify_dc_status)"
-            "$(_notify_wh_status)"
-            ""
-            ""
+            "$(_notify_status "$TELEGRAM_BOT_TOKEN")"
+            "$(_notify_status "$DISCORD_WEBHOOK_URL")"
+            "$(_notify_status "$CUSTOM_WEBHOOK_URL")"
+            "Send a test message to every channel"
+            "Notifications are $([[ "$NOTIFY_ENABLED" == "yes" ]] && echo on || echo off)"
             ""
             ""
         )
@@ -294,139 +205,136 @@ notify_setup_menu() {
         if tui_menu "Notification Settings" opts descs; then
             case $MENU_RESULT in
                 0) _notify_setup_telegram ;;
-                1) _notify_setup_discord ;;
-                2) _notify_setup_webhook ;;
+                1) _notify_setup_url "Discord" discord DISCORD_WEBHOOK_URL "Server settings > Integrations > Webhooks: create one and copy its URL" ;;
+                2) _notify_setup_url "Custom webhook" webhook CUSTOM_WEBHOOK_URL "POST requests with a JSON body will be sent to your URL" ;;
                 3) _notify_test_all ;;
-                4) _notify_disable ;;
+                4) _notify_toggle ;;
                 5) _notify_view_config ;;
                 6) return ;;
             esac
+            tui_pause
         else
             return
         fi
     done
 }
 
-_notify_tg_status() {
-    notify_load_config
-    [[ -n "$TELEGRAM_BOT_TOKEN" ]] && echo "${C_GREEN}configured${C_RESET}" || echo "${C_DIM}not set${C_RESET}"
-}
-
-_notify_dc_status() {
-    notify_load_config
-    [[ -n "$DISCORD_WEBHOOK_URL" ]] && echo "${C_GREEN}configured${C_RESET}" || echo "${C_DIM}not set${C_RESET}"
-}
-
-_notify_wh_status() {
-    notify_load_config
-    [[ -n "$CUSTOM_WEBHOOK_URL" ]] && echo "${C_GREEN}configured${C_RESET}" || echo "${C_DIM}not set${C_RESET}"
+_notify_status() {
+    if [[ -n "$1" ]]; then echo "${C_GREEN}configured${C_RESET}"; else echo "${C_DIM}not set${C_RESET}"; fi
 }
 
 _notify_save_config() {
-    mkdir -p "$(dirname "$NOTIFY_CONFIG")" || { log_error "Failed to create config directory"; return 1; }
-    # Write to temp file with secure permissions, then mv atomically
-    local tmp_conf
-    tmp_conf=$(umask 077 && mktemp "$(dirname "$NOTIFY_CONFIG")/notify.conf.XXXXXX")
-    (
-        umask 077
-        cat > "$tmp_conf" <<EOF
-# Fortify notification config
-NOTIFY_ENABLED=${NOTIFY_ENABLED}
-TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
-TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID}
-DISCORD_WEBHOOK_URL=${DISCORD_WEBHOOK_URL}
-CUSTOM_WEBHOOK_URL=${CUSTOM_WEBHOOK_URL}
-NOTIFY_ON_BLOCK=yes
-NOTIFY_ON_ABUSE=yes
-NOTIFY_ON_SCORE_DROP=yes
-EOF
-    )
-    chmod 600 "$tmp_conf"
-    mv "$tmp_conf" "$NOTIFY_CONFIG"
+    dry_run_guard "save notification settings" && return 0
+    local tmp dir="${NOTIFY_CONFIG%/*}"
+    mkdir -p "$dir" && tmp=$(umask 077 && mktemp "${NOTIFY_CONFIG}.XXXXXX") || { msg_err "Cannot write to ${dir}"; return 1; }
+    {
+        echo "# Fortify notification config"
+        local key
+        for key in NOTIFY_ENABLED TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID DISCORD_WEBHOOK_URL CUSTOM_WEBHOOK_URL \
+                   NOTIFY_ON_SCORE_DROP NOTIFY_ON_PROFILE NOTIFY_ON_UPDATE; do
+            echo "${key}=${!key}"
+        done
+    } > "$tmp" && mv -f "$tmp" "$NOTIFY_CONFIG" || { msg_err "Config could not be saved"; return 1; }
     msg_ok "Config saved to ${NOTIFY_CONFIG}"
+}
+
+# Ask for a value without showing the old one: _notify_ask <prompt> <variable>
+_notify_ask() {
+    local answer hint=""
+    [[ -n "${!2}" ]] && hint=" (Enter = keep the current one, - = remove)"
+    answer=$(tui_prompt "${1}${hint}") || return 1
+    answer="${answer//[[:space:]]/}"
+    case "$answer" in
+        "") ;;
+        -)  printf -v "$2" '%s' "" ;;
+        *)  printf -v "$2" '%s' "$answer" ;;
+    esac
 }
 
 _notify_setup_telegram() {
     msg_header "Telegram Setup"
-    echo ""
-    echo -e "  ${C_DIM}1. Message @BotFather on Telegram${C_RESET}"
-    echo -e "  ${C_DIM}2. Create a bot, copy the token${C_RESET}"
-    echo -e "  ${C_DIM}3. Add the bot to a group, get the chat ID${C_RESET}"
-    echo ""
+    echo -e "  ${C_DIM}1. Message @BotFather on Telegram, create a bot, copy the token${C_RESET}"
+    echo -e "  ${C_DIM}2. Send your bot a message (or add it to a group)${C_RESET}"
+    echo -e "  ${C_DIM}3. Get the chat ID, for example from @userinfobot${C_RESET}\n"
 
-    TELEGRAM_BOT_TOKEN=$(tui_prompt "Bot token" "$TELEGRAM_BOT_TOKEN")
-    TELEGRAM_CHAT_ID=$(tui_prompt "Chat ID" "$TELEGRAM_CHAT_ID")
-    NOTIFY_ENABLED="yes"
-
-    if [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]]; then
-        _notify_save_config
-        msg_info "Testing connection..."
-        if notify_test_telegram; then
-            msg_ok "Telegram connected! Test message sent."
-        else
-            msg_err "Connection failed. Check token and chat ID."
-        fi
+    local old_token="$TELEGRAM_BOT_TOKEN" old_chat="$TELEGRAM_CHAT_ID" problem=""
+    _notify_ask "Bot token" TELEGRAM_BOT_TOKEN || return 0
+    if [[ -z "$TELEGRAM_BOT_TOKEN" ]]; then
+        [[ -n "$old_token" ]] && { TELEGRAM_CHAT_ID=""; _notify_save_config; }
+        return 0
     fi
-    tui_pause
+    [[ "$TELEGRAM_BOT_TOKEN" =~ ^[0-9]+:[A-Za-z0-9_-]{20,}$ ]] || problem="This is not a bot token (it looks like 123456789:AAE...)"
+    if [[ -z "$problem" ]]; then
+        _notify_ask "Chat ID" TELEGRAM_CHAT_ID
+        [[ "$TELEGRAM_CHAT_ID" =~ ^(-?[0-9]+|@[A-Za-z0-9_]+)$ ]] || problem="This is not a chat ID (a number, or @channelname)"
+    fi
+    if [[ -n "$problem" ]]; then
+        TELEGRAM_BOT_TOKEN="$old_token"; TELEGRAM_CHAT_ID="$old_chat"
+        msg_err "$problem"
+        return 1
+    fi
+    NOTIFY_ENABLED="yes"
+    _notify_save_config && _notify_test_channel telegram
 }
 
-_notify_setup_discord() {
-    msg_header "Discord Setup"
-    echo ""
-    echo -e "  ${C_DIM}1. Go to Discord server settings > Integrations > Webhooks${C_RESET}"
-    echo -e "  ${C_DIM}2. Create a webhook, copy the URL${C_RESET}"
-    echo ""
-
-    DISCORD_WEBHOOK_URL=$(tui_prompt "Webhook URL" "$DISCORD_WEBHOOK_URL")
-    NOTIFY_ENABLED="yes"
-
-    if [[ -n "$DISCORD_WEBHOOK_URL" ]]; then
-        if [[ "$DISCORD_WEBHOOK_URL" != https://* ]]; then
-            msg_warn "Webhook URL does not use HTTPS — credentials may be sent in plaintext"
-        fi
-        _notify_save_config
+# _notify_setup_url <name> <channel> <variable> <hint>
+_notify_setup_url() {
+    local old="${!3}"
+    msg_header "$1 Setup"
+    echo -e "  ${C_DIM}${4}${C_RESET}\n"
+    _notify_ask "Webhook URL" "$3" || return 0
+    if [[ -n "${!3}" && ! "${!3}" =~ ^https?://[^[:space:]\"\\]+$ ]]; then
+        printf -v "$3" '%s' "$old"
+        msg_err "Invalid URL: it must start with https://"
+        return 1
     fi
-    tui_pause
+    [[ "${!3}" == http://* ]] && msg_warn "This URL does not use HTTPS — messages are sent in plain text"
+    [[ -z "${!3}" && -z "$old" ]] && return 0
+    [[ -n "${!3}" ]] && NOTIFY_ENABLED="yes"
+    _notify_save_config || return 1
+    if [[ -n "${!3}" ]]; then _notify_test_channel "$2"; fi
 }
 
-_notify_setup_webhook() {
-    msg_header "Custom Webhook Setup"
-    echo ""
-    echo -e "  ${C_DIM}POST requests with JSON body will be sent to your URL${C_RESET}"
-    echo ""
-
-    CUSTOM_WEBHOOK_URL=$(tui_prompt "Webhook URL" "$CUSTOM_WEBHOOK_URL")
-    NOTIFY_ENABLED="yes"
-
-    if [[ -n "$CUSTOM_WEBHOOK_URL" ]]; then
-        if [[ "$CUSTOM_WEBHOOK_URL" != https://* ]]; then
-            msg_warn "Webhook URL does not use HTTPS — data may be sent in plaintext"
-        fi
-        _notify_save_config
+_notify_test_channel() {
+    dry_run_guard "send a test message (${1})" && return 0
+    msg_info "Sending a test message to ${1}..."
+    if "_notify_${1}" "Test notification" "Notifications from this server are working. You will hear about score drops, applied profiles and updates." "success"; then
+        msg_ok "${1}: delivered"
+    else
+        msg_err "${1}: not delivered — check the settings (details in ${FORTIFY_LOG})"
+        return 1
     fi
-    tui_pause
 }
 
 _notify_test_all() {
-    notify_send "Test Notification" "This is a test from Fortify. If you see this, notifications are working!" "success"
-    msg_ok "Test notification sent to all configured channels"
-    tui_pause
+    local channel channels
+    channels=$(_notify_channels)
+    if [[ -z "$channels" ]]; then
+        msg_warn "No notification channel is set up yet"
+        return 1
+    fi
+    [[ "$NOTIFY_ENABLED" == "yes" ]] || msg_warn "Notifications are switched off — this is only a test"
+    for channel in $channels; do _notify_test_channel "$channel"; done
 }
 
-_notify_disable() {
-    NOTIFY_ENABLED="no"
-    _notify_save_config
-    msg_ok "All notifications disabled"
-    tui_pause
+_notify_toggle() {
+    if [[ "$NOTIFY_ENABLED" == "yes" ]]; then
+        NOTIFY_ENABLED="no"
+        _notify_save_config && msg_done "All notifications disabled"
+    elif [[ -z "$(_notify_channels)" ]]; then
+        msg_warn "Set up a channel first"
+    else
+        NOTIFY_ENABLED="yes"
+        _notify_save_config && msg_done "Notifications enabled"
+    fi
 }
 
 _notify_view_config() {
     msg_header "Notification Config"
     if [[ -f "$NOTIFY_CONFIG" ]]; then
-        # Mask tokens
-        sed 's/\(TOKEN=\).*/\1********/' "$NOTIFY_CONFIG" | sed 's/^/  /'
+        # Webhook URLs are secrets too: whoever has one can post
+        sed -E 's/^([A-Z_]*(TOKEN|URL)=).+/\1********/; s/^/  /' "$NOTIFY_CONFIG"
     else
         msg_info "No notification config found"
     fi
-    tui_pause
 }

@@ -52,10 +52,11 @@ readonly SYM_LOCK="🔒"
 readonly SYM_FIRE="🔥"
 
 # ── Globals ─────────────────────────────────────────────────
-FORTIFY_VERSION="0.9"
+FORTIFY_VERSION="1.0"
 FORTIFY_DIR="${FORTIFY_DIR:-/opt/fortify}"
-FORTIFY_LOG="/var/log/fortify.log"
+FORTIFY_LOG="${FORTIFY_LOG:-/var/log/fortify.log}"
 FORTIFY_BACKUP_DIR="/var/lib/fortify/backups"
+FORTIFY_SYSCTL_FILE="/etc/sysctl.d/99-zz-fortify.conf"   # sorts after 99-sysctl.conf
 FORTIFY_DRY_RUN="${FORTIFY_DRY_RUN:-0}"
 
 # ── Tunable constants ──────────────────────────────────────
@@ -64,15 +65,18 @@ readonly FORTIFY_NOTIFY_RETRIES=3
 readonly FORTIFY_NOTIFY_RETRY_DELAY=2
 readonly FORTIFY_CURL_TIMEOUT=10
 readonly FORTIFY_GEODAT_MIN_SIZE=1000000
+# Addresses that proxy users must not reach through this server
+readonly PRIVATE_NETS="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 ::/128 ::1/128 fc00::/7 fe80::/10"
 readonly FORTIFY_SYN_RATE="30/second"
-readonly FORTIFY_SYN_BURST=50
+readonly FORTIFY_SYN_BURST=200   # one page load through a proxy can open 100+ connections
 
 # ── Logging ─────────────────────────────────────────────────
 _log() {
     local level="$1"; shift
     local msg="$*"
+    msg="${msg//$'\n'/ }"   # one event = one line (no forged log entries)
     # Use bash builtin printf %(...)T to avoid forking date (bash 4.2+)
-    printf '%(%Y-%m-%d %H:%M:%S)T [%s] %s\n' -1 "$level" "$msg" >> "${FORTIFY_LOG}" 2>/dev/null || true
+    { printf '%(%Y-%m-%d %H:%M:%S)T [%s] %s\n' -1 "$level" "$msg" >> "${FORTIFY_LOG}"; } 2>/dev/null || true
 }
 
 log_info()  { _log "INFO"  "$@"; }
@@ -83,21 +87,30 @@ log_debug() { [[ "${FORTIFY_DEBUG:-0}" == "1" ]] && _log "DEBUG" "$@" || true; }
 # Structured security audit log (module, action, target, detail)
 log_security() {
     local action="$1" module="${2:-system}" target="${3:-}" detail="${4:-}"
-    printf '%(%Y-%m-%d %H:%M:%S)T [SECURITY] module=%s action=%s target=%s detail=%s\n' \
-        -1 "$module" "$action" "$target" "$detail" \
-        >> "${FORTIFY_LOG}" 2>/dev/null || true
+    _log "SECURITY" "module=${module} action=${action} target=${target} detail=${detail}"
 }
 
 # ── Dry-run guard ──────────────────────────────────────────
 # Returns 0 (true) if dry-run mode is active, meaning caller should skip the action.
 # Usage: dry_run_guard "description of action" && return 0
 dry_run_guard() {
-    if [[ "${FORTIFY_DRY_RUN:-0}" == "1" ]]; then
+    if is_dry_run; then
         msg_info "[DRY-RUN] Would: $1"
         log_info "[DRY-RUN] $1"
         return 0
     fi
     return 1
+}
+
+is_dry_run() { [[ "${FORTIFY_DRY_RUN:-0}" == "1" ]]; }
+
+# Report a completed change. In dry-run mode nothing was changed, so say that instead.
+msg_done() {
+    if is_dry_run; then
+        msg_info "[DRY-RUN] Would report: ${*}"
+    else
+        msg_ok "$@"
+    fi
 }
 
 # ── Print helpers (to terminal) ─────────────────────────────
@@ -109,10 +122,10 @@ msg_info() { echo -e " ${C_CYAN}${SYM_ARROW}${C_RESET} ${*}"; }
 
 # Bold section header
 msg_header() {
+    local _title="$*" _hdr_line="" _i
     echo ""
-    echo -e "${C_BOLD}${C_CYAN}  ${*}${C_RESET}"
-    local _hdr_line="" _i
-    for (( _i=0; _i<${#*}; _i++ )); do _hdr_line+="─"; done
+    echo -e "${C_BOLD}${C_CYAN}  ${_title}${C_RESET}"
+    for (( _i=0; _i<${#_title}; _i++ )); do _hdr_line+="─"; done
     echo -e "${C_DIM}  ${_hdr_line}${C_RESET}"
 }
 
@@ -126,9 +139,9 @@ detect_os() {
 
     if [[ -f /etc/os-release ]]; then
         # Parse key=value safely without sourcing (avoids arbitrary code execution)
-        OS_ID=$(grep -m1 '^ID=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')
+        OS_ID=$(grep -m1 '^ID=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d "\"'" || true)
         OS_ID="${OS_ID:-unknown}"
-        OS_VERSION=$(grep -m1 '^VERSION_ID=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')
+        OS_VERSION=$(grep -m1 '^VERSION_ID=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d "\"'" || true)
     elif [[ -f /etc/redhat-release ]]; then
         OS_ID="centos"
         OS_VERSION=$(grep -oE '[0-9]+' /etc/redhat-release | head -1)
@@ -194,6 +207,20 @@ has_cmd() {
     command -v "$1" &>/dev/null
 }
 
+# Host name without depending on the `hostname` package
+_hostname() {
+    hostname 2>/dev/null || uname -n 2>/dev/null || echo "unknown"
+}
+
+# Best-effort public IPv4 of this server (for display only)
+_server_ip() {
+    local ip=""
+    has_cmd curl && ip=$(curl -s4 --max-time 5 https://ifconfig.me/ip 2>/dev/null) || true
+    is_valid_ip "$ip" || ip=$({ ip -4 route get 1.1.1.1 2>/dev/null || true; } | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+    is_valid_ip "$ip" || ip="<server-ip>"
+    echo "$ip"
+}
+
 # ── Portable tool wrappers (fallbacks for minimal systems) ──
 
 # Human-readable byte sizes (no numfmt dependency)
@@ -234,9 +261,12 @@ _pgrep_f() {
     fi
 }
 
+# BusyBox answers "This is not GNU sed version 4.0", so look at the start of the line only
+_sed_is_gnu() { [[ "$(sed --version 2>/dev/null | sed -n 1p)" =~ ^(sed )?\(?GNU ]]; }
+
 # Portable sed -i (works on GNU sed, BusyBox sed, and BSD sed)
 _sed_inplace() {
-    if sed --version 2>/dev/null | grep -q 'GNU'; then
+    if _sed_is_gnu; then
         sed -i "$@"
     else
         # BusyBox/BSD: write to temp then move
@@ -248,50 +278,63 @@ _sed_inplace() {
 
 # ── Atomic sysctl.conf helper ──────────────────────────────
 # Usage: _sysctl_persist "net.ipv4.tcp_syncookies" "1"
-# Applies immediately via sysctl -w AND persists to /etc/sysctl.conf atomically
+# Applies immediately via sysctl -w AND persists for the next boot.
+# Own file in /etc/sysctl.d: newer Debian/Ubuntu no longer read /etc/sysctl.conf at boot.
 _sysctl_persist() {
     local key="$1" value="$2"
-    local sysctl_file="/etc/sysctl.conf"
-    local escaped_key="${key//./\\.}"
+    local file="${FORTIFY_SYSCTL_FILE}"
+    dry_run_guard "set sysctl ${key}=${value}" && return 0
 
-    # Apply immediately
-    sysctl -w "${key}=${value}" &>/dev/null || log_warn "sysctl -w ${key}=${value} failed"
-
-    # Persist atomically: read file, update/append key, write via temp+mv
-    local tmpfile
-    tmpfile=$(mktemp "${sysctl_file}.fortify.XXXXXX") || { log_error "Failed to create sysctl temp file"; return 1; }
-
-    if [[ -f "$sysctl_file" ]]; then
-        if grep -q "^[[:space:]]*${escaped_key}[[:space:]]*=" "$sysctl_file" 2>/dev/null; then
-            # Key exists — replace it
-            sed "s/^[[:space:]]*${escaped_key}[[:space:]]*=.*/${key} = ${value}/" "$sysctl_file" > "$tmpfile"
-        else
-            # Key absent — append
-            { cat "$sysctl_file"; printf '\n%s = %s\n' "$key" "$value"; } > "$tmpfile"
-        fi
-    else
-        printf '%s = %s\n' "$key" "$value" > "$tmpfile"
+    local rc=0
+    if ! sysctl -w "${key}=${value}" &>/dev/null; then
+        log_warn "sysctl -w ${key}=${value} failed"
+        rc=1
+    # Some versions report success for a value that the kernel refused
+    elif [[ "$(sysctl -n "$key" 2>/dev/null | tr -s ' \t' ' ')" != "$value" ]]; then
+        log_warn "The kernel did not accept ${key}=${value}"
+        rc=1
     fi
 
-    chmod 644 "$tmpfile" 2>/dev/null
-    mv "$tmpfile" "$sysctl_file" || { log_error "Failed to update ${sysctl_file}"; rm -f "$tmpfile"; return 1; }
+    mkdir -p "${file%/*}" || return 1
+    local tmp
+    tmp=$(mktemp "${file}.XXXXXX") || { log_error "Failed to create sysctl temp file"; return 1; }
+    {
+        echo "# Managed by Fortify"
+        if [[ -f "$file" ]]; then
+            awk -v k="$key" '/^#/ { next } { split($0, a, "="); gsub(/[[:space:]]/, "", a[1]); if (a[1] != "" && a[1] != k) print }' "$file"
+        fi
+        printf '%s = %s\n' "$key" "$value"
+    } > "$tmp"
+    chmod 644 "$tmp"
+    mv "$tmp" "$file" || { log_error "Failed to update ${file}"; rm -f "$tmp"; return 1; }
+
+    # /etc/sysctl.conf is not ours to edit. At boot our file (99-zz-...) is read after it.
+    # Conntrack keys only exist once the module is loaded, which is later than sysctl at boot
+    if [[ "$key" == net.netfilter.nf_conntrack* && -d /etc/modules-load.d ]]; then
+        echo "nf_conntrack" > /etc/modules-load.d/fortify.conf
+    fi
+    return $rc
 }
 
 # Install a package if missing
 ensure_pkg() {
     local cmd="$1"
     local pkg="${2:-$1}"
-    if has_cmd "$cmd"; then
-        return 0
-    fi
+    has_cmd "$cmd" && return 0
+    dry_run_guard "install package ${pkg}" && return 0
     msg_info "Installing ${pkg}..."
     case "${PKG_MANAGER}" in
-        apt)     apt-get update -qq && apt-get install -y -qq "$pkg" ;;
-        dnf|yum) "${PKG_MANAGER}" install -y -q "$pkg" ;;
+        apt)
+            # A single broken third-party repo must not block the install
+            DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 update -qq &>/dev/null || true
+            DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=60 install -y -qq "$pkg" >/dev/null 2>>"${FORTIFY_LOG}" ;;
+        dnf|yum) "${PKG_MANAGER}" install -y -q "$pkg" >/dev/null 2>>"${FORTIFY_LOG}" ;;
         apk)     apk add --quiet "$pkg" ;;
-        pacman)  pacman -S --noconfirm --quiet "$pkg" ;;
+        pacman)  pacman -S --noconfirm --quiet "$pkg" >/dev/null ;;
         *)       msg_err "Cannot install ${pkg}: unknown package manager"; return 1 ;;
-    esac
+    esac || { log_error "Package install failed: ${pkg}"; return 1; }
+    hash -r
+    has_cmd "$cmd"
 }
 
 # ── Service helpers ─────────────────────────────────────────
@@ -318,12 +361,96 @@ service_restart() {
 
 service_stop() {
     local svc="$1"
+    dry_run_guard "stop service ${svc}" && return 0
     log_info "Stopping service: ${svc}"
     case "${INIT_SYSTEM}" in
         systemd)  systemctl stop "$svc" ;;
         openrc)   rc-service "$svc" stop ;;
         *)        "/etc/init.d/${svc}" stop ;;
     esac
+}
+
+service_enable() {
+    local svc="$1"
+    dry_run_guard "enable service ${svc} at boot" && return 0
+    case "${INIT_SYSTEM}" in
+        systemd)  systemctl enable "$svc" &>/dev/null ;;
+        openrc)   rc-update add "$svc" default &>/dev/null ;;
+        *)        return 1 ;;
+    esac
+}
+
+# systemd service that a process belongs to: _unit_of_pid <pid>
+_unit_of_pid() {
+    # Not cron or rc.local: they only started the program, a restart of them does not restart it
+    { sed -n 's#.*/\([^/]*\.service\)$#\1#p' "/proc/${1}/cgroup" 2>/dev/null || true; } | \
+        sed -n '1{/^user@/d;/^docker/d;/^containerd/d;/^cron/d;/^atd\./d;/^rc-local\./d;p;}'
+}
+
+# First process with this name that is not inside a Docker/Podman container (those are not
+# ours to manage), or with "container" as second argument: any process. _host_pid <name> [container]
+_host_pid() {
+    local pid
+    # The kernel cuts process names at 15 characters
+    for pid in $(_pgrep_x "${1:0:15}" 2>/dev/null || true); do
+        [[ "$pid" =~ ^[0-9]+$ ]] || continue
+        if [[ "${2:-}" != "container" ]] && grep -qE 'docker|containerd|libpod' "/proc/${pid}/cgroup" 2>/dev/null; then continue; fi
+        echo "$pid"; return 0
+    done
+}
+
+# Values of an option in a list of arguments, one per line: _opt_values <option names regex>
+_opt_values() {
+    awk -v re="^--?($1)(=|\$)" '
+        want { print; want = 0; next }
+        $0 ~ re { if (i = index($0, "=")) print substr($0, i + 1); else want = 1 }' || true
+}
+
+# All values of an option of a running process: _cmdline_opts <pid> <option names regex>
+_cmdline_opts() {
+    [[ -n "$1" ]] || return 0
+    { tr '\0' '\n' < "/proc/${1}/cmdline"; } 2>/dev/null | _opt_values "$2"
+}
+_cmdline_opt() { _cmdline_opts "$@" | sed -n 1p; }
+
+# Same, from the start command in a systemd unit: _unit_opts <unit> <option names regex>
+_unit_opts() {
+    [[ "$INIT_SYSTEM" == "systemd" ]] || return 0
+    { systemctl cat "$1" 2>/dev/null || true; } | sed -n 's/^ExecStart=//p' | tail -n1 | tr -s ' \t' '\n' | tr -d "\"'" | _opt_values "$2"
+}
+_unit_opt() { _unit_opts "$@" | sed -n 1p; }
+
+# Restart a service that is running, and make sure it stays up.
+# A stopped service is left alone (it reads its config at the next start), unless SVC_FORCE=1.
+service_restart_verified() {
+    local svc="$1" i
+    service_is_active "$svc" || [[ "${SVC_FORCE:-0}" == "1" ]] || return 0
+    dry_run_guard "restart service ${svc}" && return 0
+    if [[ "$INIT_SYSTEM" == "systemd" ]]; then systemctl reset-failed "$svc" 2>/dev/null || true; fi
+    service_restart "$svc" &>>"${FORTIFY_LOG}" || return 1
+    for i in 1 2 3; do
+        sleep 0.8
+        service_is_active "$svc" || return 1
+    done
+}
+
+# After a change: did the process from before really end? If not, it was started by hand or by
+# a program that we do not know, and it still uses the old config. config_in_use <name> <old pid>
+config_in_use() {
+    [[ -n "$2" && -d "/proc/${2}" ]] || return 0
+    msg_warn "${1} (process ${2}) was not started by a service, so Fortify cannot restart it"
+    msg_info "The new config is saved. Restart ${1} yourself — until then it uses the old one."
+    return 1
+}
+
+# Version compare: _ver_ge 1.12.3 1.11
+_ver_ge() { [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" == "$2" ]]; }
+
+# Random letters and digits: _random_string <length>
+_random_string() {
+    local s=""
+    while [[ ${#s} -lt $1 ]]; do s+=$(head -c 64 /dev/urandom | base64 | tr -dc 'A-Za-z0-9'); done
+    echo "${s:0:$1}"
 }
 
 # ── Terminal helpers ────────────────────────────────────────
@@ -345,54 +472,109 @@ get_term_height() {
 # ── Validation helpers ──────────────────────────────────────
 is_valid_port() {
     local port="${1:-}"
-    [[ -n "$port" ]] || return 1
-    [[ "$port" =~ ^[0-9]+$ ]] && [[ $port -ge 1 && $port -le 65535 ]]
+    # No leading zeros: bash would read 010 as octal 8
+    [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 ))
 }
 
 is_valid_ip() {
     local ip="${1:-}"
-    [[ -n "$ip" ]] || return 1
-    # IPv6 validation (contains colon)
     if [[ "$ip" == *:* ]]; then
-        # Basic IPv6 format: hex groups separated by colons, allow :: shorthand
-        [[ "$ip" =~ ^[0-9a-fA-F:]+$ ]] || return 1
-        # Must have at least one colon, no more than 7 colon groups
-        local colons="${ip//[^:]}"
-        [[ ${#colons} -ge 1 && ${#colons} -le 7 ]] || return 1
-        return 0
+        _ip6_hex "$ip" >/dev/null
+        return
     fi
-    # IPv4 validation
-    [[ "$ip" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || return 1
-    # Validate each octet is 0-255
-    local IFS='.'
-    local -a octets=($ip)
-    local o
-    for o in "${octets[@]}"; do
-        [[ "$o" =~ ^0[0-9] ]] && return 1  # reject leading zeros (octal ambiguity)
-        [[ $o -le 255 ]] || return 1
+    [[ "$ip" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]] || return 1
+    local i
+    for i in 1 2 3 4; do
+        (( BASH_REMATCH[i] <= 255 )) || return 1
     done
-    return 0
+}
+
+# Expand an IPv6 address to 32 hex digits. Returns 1 if it is not a valid address.
+_ip6_hex() {
+    local ip="${1,,}"
+    [[ "$ip" =~ ^[0-9a-f:.]+$ && "$ip" == *:* ]] || return 1
+
+    # Embedded IPv4 tail (::ffff:192.0.2.1)
+    if [[ "$ip" == *.* ]]; then
+        local v4="${ip##*:}" a b c d t4
+        is_valid_ip "$v4" || return 1
+        IFS=. read -r a b c d <<< "$v4"
+        printf -v t4 '%02x%02x:%02x%02x' "$a" "$b" "$c" "$d"
+        ip="${ip%:*}:${t4}"
+    fi
+
+    [[ "$ip" == *:::* ]] && return 1
+    local head="$ip" tail="" gap=0
+    if [[ "$ip" == *::* ]]; then
+        head="${ip%%::*}"; tail="${ip#*::}"; gap=1
+        [[ "$tail" == *::* ]] && return 1
+    fi
+    [[ "$head" == :* || "$head" == *: || "$tail" == :* || "$tail" == *: ]] && return 1
+
+    local -a h=() t=()
+    [[ -n "$head" ]] && IFS=: read -ra h <<< "$head"
+    [[ -n "$tail" ]] && IFS=: read -ra t <<< "$tail"
+    local n=$(( ${#h[@]} + ${#t[@]} )) g out="" i
+    if [[ $gap -eq 1 ]]; then (( n <= 7 )) || return 1; else (( n == 8 )) || return 1; fi
+    for g in "${h[@]}"; do
+        [[ "$g" =~ ^[0-9a-f]{1,4}$ ]] || return 1
+        printf -v g '%04x' "0x$g"; out+="$g"
+    done
+    for (( i=n; i<8; i++ )); do out+="0000"; done
+    for g in "${t[@]}"; do
+        [[ "$g" =~ ^[0-9a-f]{1,4}$ ]] || return 1
+        printf -v g '%04x' "0x$g"; out+="$g"
+    done
+    printf '%s\n' "$out"
+}
+
+# _ip_in_cidr <ip> <ip-or-cidr>
+_ip_in_cidr() {
+    local ip="$1" net="${2%%/*}" bits=""
+    [[ "$2" == */* ]] && bits="${2##*/}"
+    if [[ "$ip" == *:* ]]; then
+        [[ "$net" == *:* ]] || return 1
+        local x y full rest
+        x=$(_ip6_hex "$ip") || return 1
+        y=$(_ip6_hex "$net") || return 1
+        bits="${bits:-128}"; full=$((bits / 4)); rest=$((bits % 4))
+        [[ "${x:0:full}" == "${y:0:full}" ]] || return 1
+        (( rest == 0 )) && return 0
+        (( (0x${x:full:1} >> (4 - rest)) == (0x${y:full:1} >> (4 - rest)) ))
+    else
+        [[ "$net" == *:* ]] && return 1
+        is_valid_ip "$ip" && is_valid_ip "$net" || return 1
+        bits="${bits:-32}"
+        (( bits == 0 )) && return 0
+        local a b c d e f g h
+        IFS=. read -r a b c d <<< "$ip"
+        IFS=. read -r e f g h <<< "$net"
+        (( ((a<<24|b<<16|c<<8|d) >> (32 - bits)) == ((e<<24|f<<16|g<<8|h) >> (32 - bits)) ))
+    fi
+}
+
+# Client IPs of the SSH session that is running Fortify. sudo removes SSH_CONNECTION,
+# so look at the environment of the parent processes as well.
+_admin_ips() {
+    local conn="${SSH_CONNECTION:-${SSH_CLIENT:-}}" pid=$$ i
+    for (( i=0; i<15 && pid>1; i++ )); do
+        [[ -n "$conn" ]] && break
+        conn=$({ tr '\0' '\n' < "/proc/${pid}/environ"; } 2>/dev/null | sed -n 's/^SSH_CONNECTION=//p' | head -n1) || true
+        pid=$({ awk '/^PPid:/ {print $2}' "/proc/${pid}/status"; } 2>/dev/null) || true
+        [[ "$pid" =~ ^[0-9]+$ ]] || break
+    done
+    conn="${conn%% *}"
+    conn="${conn#::ffff:}"
+    [[ -z "$conn" ]] || echo "$conn"
 }
 
 is_valid_cidr() {
     local cidr="${1:-}"
-    [[ -n "$cidr" ]] || return 1
-    # IPv6 CIDR (e.g., 2001:db8::/32)
-    if [[ "$cidr" == *:* ]]; then
-        [[ "$cidr" =~ ^([0-9a-fA-F:]+)/([0-9]{1,3})$ ]] || return 1
-        local ip="${BASH_REMATCH[1]}"
-        local prefix="${BASH_REMATCH[2]}"
-        is_valid_ip "$ip" || return 1
-        [[ $prefix -le 128 ]] || return 1
-        return 0
-    fi
-    # IPv4 CIDR
-    [[ "$cidr" =~ ^([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})/([0-9]{1,2})$ ]] || return 1
-    local ip="${BASH_REMATCH[1]}"
-    local prefix="${BASH_REMATCH[2]}"
-    is_valid_ip "$ip" || return 1
-    [[ $prefix -le 32 ]] || return 1
-    return 0
+    [[ "$cidr" =~ ^([^/]+)/(0|[1-9][0-9]{0,2})$ ]] || return 1
+    local ip="${BASH_REMATCH[1]}" prefix="${BASH_REMATCH[2]}" max=32
+    [[ "$ip" == *:* ]] && max=128
+    (( prefix <= max )) || return 1
+    is_valid_ip "$ip"
 }
 
 is_valid_country_code() {
@@ -401,24 +583,7 @@ is_valid_country_code() {
     [[ "$code" =~ ^[a-zA-Z]{2}$ ]]
 }
 
-# ── Portable sed helpers ───────────────────────────────────
-# Replace only the first matching line in a file (portable: works on BusyBox/Alpine)
-# GNU sed supports `0,/pattern/s/.../.../' but BusyBox sed does not.
-# Usage: sed_first_replace "pattern" "replacement" "file"
-sed_first_replace() {
-    local pattern="$1" replacement="$2" file="$3"
-    if sed --version 2>/dev/null | { grep -q 'GNU' || false; }; then
-        # GNU sed: use 0,/pattern/ for first-occurrence
-        sed -i "0,/${pattern}/s|${pattern}|${replacement}|" "$file"
-    else
-        # Portable: awk-based first-occurrence replace
-        awk -v p="$pattern" -v r="$replacement" '
-            !done && $0 ~ p { sub(p, r); done=1 }
-            { print }
-        ' "$file" > "${file}.fortify.tmp" && mv "${file}.fortify.tmp" "$file"
-    fi
-}
-
+# ── Process helpers ─────────────────────────────────────────
 # Portable timeout wrapper (uses timeout if available, else background+kill)
 run_with_timeout() {
     local secs="$1"; shift
@@ -463,9 +628,38 @@ list_listen_udp() {
     fi
 }
 
-# Count listening TCP ports
+# Every listening socket as "proto address port process" (works with ss and netstat)
+list_listeners() {
+    local proto
+    for proto in tcp udp; do
+        { "list_listen_${proto}" 2>/dev/null || true; } | awk -v p="$proto" '
+            function emit(a, proc,   n) {
+                n = match(a, /:[0-9]+$/); if (!n) return
+                print p, substr(a, 1, n - 1), substr(a, n + 1), proc
+            }
+            $1 == "LISTEN" || $1 == "UNCONN" {                     # ss
+                proc = "unknown"
+                if (match($0, /users:\(\("[^"]+/)) proc = substr($0, RSTART + 9, RLENGTH - 9)
+                emit($4, proc); next
+            }
+            $1 ~ /^(tcp|udp)6?$/ {                                  # netstat
+                proc = $NF; if (proc !~ /\//) proc = "unknown"; sub(/^[0-9]+\//, "", proc)
+                emit($4, proc)
+            }' || true
+    done
+}
+
+# Number of distinct TCP ports reachable from outside (loopback-only listeners do not count)
 count_listen_tcp() {
-    { list_listen_tcp 2>/dev/null || true; } | { grep -c 'LISTEN' || echo "0"; }
+    list_listeners | awk '$1 == "tcp" && $2 !~ /^(127\.|\[::1\]|::1|\[::ffff:127\.)/ { seen[$3] = 1 } END { n = 0; for (i in seen) n++; print n }'
+}
+
+# UDP port a process listens on: _udp_port_of_pid <pid>
+_udp_port_of_pid() {
+    { list_listen_udp 2>/dev/null || true; } | awk -v pid="$1" '
+        index($0, "pid=" pid ",") || index($0, " " pid "/") {
+            n = match($4, /:[0-9]+$/); if (n) { print substr($4, n + 1); exit }
+        }'
 }
 
 # ── Profile INI parsing helper ─────────────────────────────
@@ -473,24 +667,44 @@ count_listen_tcp() {
 # Usage: val=$(_profile_val "$section" "key_name")
 # Zero-fork: pure bash string matching (no grep/cut/tr)
 _profile_val() {
-    local section="$1" key="$2" line
-    while IFS= read -r line; do
-        if [[ "$line" == "${key}="* ]]; then
-            local val="${line#*=}"
-            # Trim whitespace (no tr fork)
-            val="${val#"${val%%[! ]*}"}"
-            val="${val%"${val##*[! ]}"}"
-            printf '%s' "$val"
-            return
-        fi
-    done <<< "$section"
+    local val
+    val=$(_profile_val_raw "$1" "$2")
+    val="${val//$'\r'/}"
+    # "yes   # my note" and "yes ; my note"
+    [[ "$val" =~ ^(.*[^[:space:]])?[[:space:]]+[#\;] ]] && val="${BASH_REMATCH[1]}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    printf '%s' "$val"
+}
+
+# Is a yes/no setting of a profile "yes" (or "no")?  _profile_is <section text> <key> <yes|no>
+# Fails for a missing setting. A value that is neither counts as a problem of the profile.
+PROFILE_PROBLEMS=0
+_profile_is() {
+    local val; val=$(_profile_val "$1" "$2")
+    case "${val,,}" in
+        "") return 1 ;;
+        yes|y|true|on|1|enable|enabled) [[ "$3" == "yes" ]] ;;
+        no|n|false|off|0|disable|disabled) [[ "$3" == "no" ]] ;;
+        *)  # Asked twice (yes? no?), reported once
+            [[ "$3" == "yes" ]] && { msg_warn "Profile: ${2}=${val} is neither yes nor no — ignored"; PROFILE_PROBLEMS=$((PROFILE_PROBLEMS + 1)); }
+            return 1 ;;
+    esac
+}
+
+# Lines of one [section] of a profile file: _profile_section <file> <name>
+_profile_section() {
+    awk -v want="[$2]" '
+        { sub(/\r$/, ""); line = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", line) }
+        line ~ /^\[.*\]$/ { on = (line == want); next }
+        on && line != "" && line !~ /^#/ { print line }' "$1" 2>/dev/null
 }
 
 # Same but preserves spaces in value (for comma-separated lists, etc.)
 _profile_val_raw() {
     local section="$1" key="$2" line
     while IFS= read -r line; do
-        if [[ "$line" == "${key}="* ]]; then
+        if [[ "$line" =~ ^[[:space:]]*"${key}"[[:space:]]*= ]]; then
             printf '%s' "${line#*=}"
             return
         fi
@@ -520,86 +734,74 @@ json_get() {
     fi
 }
 
+# Print a JSON file without // and /* */ and # comments (Xray and sing-box allow them, jq does not)
+json_strip_comments() {
+    awk '
+    # A comma is held back until it is clear that no bracket follows
+    function put(c) {
+        if (c ~ /[[:space:]]/) { if (comma) space = space c; else out = out c; return }
+        if (comma) { out = out (c == "]" || c == "}" ? "" : ",") space; comma = 0; space = "" }
+        if (c == ",") comma = 1; else out = out c
+    }
+    { line = $0 "\n"; n = length(line); out = ""
+      for (i = 1; i <= n; i++) {
+        c = substr(line, i, 1); d = substr(line, i, 2)
+        if (block) { if (d == "*/") { block = 0; i++ } continue }
+        if (str) { out = out c; if (c == "\\") { i++; out = out substr(line, i, 1) } else if (c == "\"") str = 0; continue }
+        if (c == "\"") { str = 1; put(c); continue }
+        if (d == "/*") { block = 1; i++; continue }
+        if (d == "//" || c == "#") { put("\n"); break }
+        put(c)
+      }
+      printf "%s", out }' "$1"
+}
+
 # ── File helpers ────────────────────────────────────────────
-# Safely write to a file (atomic via temp + mv)
-safe_write() {
-    local target="$1"
-    local content="$2"
-    dry_run_guard "write ${target}" && return 0
-
-    local tmpfile
-    tmpfile=$(mktemp "${target}.fortify.XXXXXX")
-
-    if ! printf '%s\n' "$content" > "$tmpfile"; then
-        log_error "Failed to write temp file for ${target}"
-        rm -f "$tmpfile"
-        return 1
+# Move a prepared temp file over a config, keeping the target's owner, mode and SELinux label.
+# Follows symlinks, so a linked config stays linked. replace_file <tmp> <target>
+replace_file() {
+    local tmp="$1" target="$2"
+    target=$(readlink -f "$target" 2>/dev/null || echo "$target")
+    if [[ -e "$target" ]]; then
+        local staged
+        staged=$(mktemp "${target}.fortify.XXXXXX") || return 1
+        if ! cat "$tmp" > "$staged"; then rm -f "$staged"; return 1; fi
+        local ref_mode ref_owner
+        ref_mode=$(stat -c '%a' "$target") && ref_owner=$(stat -c '%u:%g' "$target") || { rm -f "$staged"; return 1; }
+        chown "$ref_owner" "$staged" && chmod "$ref_mode" "$staged" || { rm -f "$staged"; return 1; }
+        chcon --reference="$target" "$staged" 2>/dev/null || true
+        mv -f "$staged" "$target" || { rm -f "$staged"; return 1; }
+        rm -f "$tmp"
+    else
+        mv -f "$tmp" "$target" || return 1
+        if has_cmd restorecon; then restorecon "$target" 2>/dev/null || true; fi
     fi
-
-    # Verify non-empty write if content was non-empty (disk-full protection)
-    if [[ ! -s "$tmpfile" ]] && [[ -n "$content" ]]; then
-        log_error "Temp file is empty after write — possible disk-full: ${target}"
-        rm -f "$tmpfile"
-        return 1
-    fi
-
-    # Preserve original file permissions and ownership (portable: GNU fallback to stat)
-    if [[ -f "$target" ]]; then
-        if ! chmod --reference="$target" "$tmpfile" 2>/dev/null; then
-            local _perms
-            _perms=$(stat -c '%a' "$target" 2>/dev/null || stat -f '%Lp' "$target" 2>/dev/null)
-            [[ -n "${_perms:-}" ]] && chmod "$_perms" "$tmpfile" 2>/dev/null || true
-        fi
-        if ! chown --reference="$target" "$tmpfile" 2>/dev/null; then
-            local _owner _group
-            _owner=$(stat -c '%U' "$target" 2>/dev/null || stat -f '%Su' "$target" 2>/dev/null)
-            _group=$(stat -c '%G' "$target" 2>/dev/null || stat -f '%Sg' "$target" 2>/dev/null)
-            [[ -n "${_owner:-}" && -n "${_group:-}" ]] && chown "${_owner}:${_group}" "$tmpfile" 2>/dev/null || true
-        fi
-    fi
-
-    sync "$tmpfile" 2>/dev/null || true
-
-    if ! mv "$tmpfile" "$target"; then
-        log_error "Failed to move temp file to ${target}"
-        rm -f "$tmpfile"
-        return 1
-    fi
-
-    log_info "Wrote ${target}"
+    log_info "Updated ${target}"
 }
 
 # ── Confirmation prompt ─────────────────────────────────────
 confirm() {
-    local prompt="${1:-Continue?}"
-    local default="${2:-n}"
-    local yn_hint
-    if [[ "$default" == "y" ]]; then
-        yn_hint="[Y/n]"
-    else
-        yn_hint="[y/N]"
-    fi
+    local prompt="${1:-Continue?}" default="${2:-n}" yn_hint="[y/N]" answer=""
+    [[ "$default" == "y" ]] && yn_hint="[Y/n]"
     echo -ne " ${C_YELLOW}${prompt} ${yn_hint}${C_RESET} "
-    read -r answer || true
+    # Closed input is never a "yes"
+    read -r answer || { echo ""; [[ -n "$answer" ]] || return 1; }
     answer="${answer:-$default}"
-    [[ "${answer,,}" == "y" ]]
+    [[ "${answer,,}" == "y" || "${answer,,}" == "yes" ]]
 }
 
 # ── Init ────────────────────────────────────────────────────
 utils_init() {
     # Create required directories
     mkdir -p "$(dirname "$FORTIFY_LOG")" 2>/dev/null || true
-    mkdir -p "${FORTIFY_BACKUP_DIR}" 2>/dev/null || true
+    ( umask 077; mkdir -p "${FORTIFY_BACKUP_DIR}" ) 2>/dev/null || true
+    chmod 700 "${FORTIFY_BACKUP_DIR}" 2>/dev/null || true
     touch "${FORTIFY_LOG}" 2>/dev/null || true
     chmod 600 "${FORTIFY_LOG}" 2>/dev/null || true
 
-    # Enforce FORTIFY_DIR ownership/permissions (prevent module injection)
+    # Fortify runs as root: nobody else may be able to write its code
     if [[ -d "${FORTIFY_DIR}" ]]; then
-        chmod 755 "${FORTIFY_DIR}" 2>/dev/null || true
-        chmod 755 "${FORTIFY_DIR}/core" 2>/dev/null || true
-        chmod 755 "${FORTIFY_DIR}/modules" 2>/dev/null || true
-        # Module files should not be world-writable
-        find "${FORTIFY_DIR}" -name "*.sh" -perm /o+w -exec chmod o-w {} \; 2>/dev/null || true
+        find "${FORTIFY_DIR}" -path '*/.git' -prune -o ! -type l -perm /022 -exec chmod go-w {} + 2>/dev/null || true
     fi
 
     detect_os

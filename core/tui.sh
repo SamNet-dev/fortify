@@ -12,39 +12,84 @@ readonly BOX_THIN_H="─" BOX_THIN_V="│"
 readonly BOX_TREE_T="├" BOX_TREE_L="└" BOX_TREE_V="│"
 
 # ── Cursor & screen control ─────────────────────────────────
-cursor_hide()    { echo -ne '\033[?25l'; }
-cursor_show()    { echo -ne '\033[?25h'; }
-cursor_home()    { echo -ne '\033[H'; }
-cursor_goto()    { echo -ne "\033[${1};${2}H"; }  # row, col
-screen_clear()   { echo -ne '\033[2J\033[H'; }
+_tui_esc()       { [[ -t 1 ]] && printf '%b' "$1"; return 0; }
+cursor_hide()    { _tui_esc '\033[?25l'; }
+cursor_show()    { _tui_esc '\033[?25h'; }
+cursor_home()    { _tui_esc '\033[H'; }
+cursor_goto()    { _tui_esc "\033[${1};${2}H"; }  # row, col
+screen_clear()   { _tui_esc '\033[2J\033[H'; }
 _TUI_ALT_SCREEN=0
-screen_alt_on()  { echo -ne '\033[?1049h'; _TUI_ALT_SCREEN=1; }
-screen_alt_off() { [[ $_TUI_ALT_SCREEN -eq 1 ]] && echo -ne '\033[?1049l'; _TUI_ALT_SCREEN=0; }
-line_clear()     { echo -ne '\033[2K\r'; }
+screen_alt_on()  { _tui_esc '\033[?1049h'; _TUI_ALT_SCREEN=1; }
+screen_alt_off() { [[ $_TUI_ALT_SCREEN -eq 1 ]] && _tui_esc '\033[?1049l'; _TUI_ALT_SCREEN=0; }
+line_clear()     { _tui_esc '\033[2K\r'; }
 
-# ── Cleanup trap ────────────────────────────────────────────
+# ── Cleanup & signals ───────────────────────────────────────
 _TUI_SAVED_STTY=""
+_TUI_READY=0          # tui_init ran
+_TUI_CRITICAL=0       # inside a change that must not be cut in half
+_TUI_PENDING=""       # exit code of a signal that waits for the end of it
+
 _tui_cleanup() {
     spinner_stop 2>/dev/null || true
-    cursor_show
-    screen_alt_off
+    cursor_show 2>/dev/null || true
+    screen_alt_off 2>/dev/null || true
     # Restore original terminal state if saved
-    if [[ -n "$_TUI_SAVED_STTY" ]]; then
-        stty "$_TUI_SAVED_STTY" 2>/dev/null || true
-    else
-        stty echo 2>/dev/null || true
+    if [[ -t 0 ]]; then
+        if [[ -n "$_TUI_SAVED_STTY" ]]; then
+            stty "$_TUI_SAVED_STTY" 2>/dev/null || true
+        else
+            stty echo 2>/dev/null || true
+        fi
     fi
 }
 
 _tui_save_terminal() {
-    _TUI_SAVED_STTY=$(stty -g 2>/dev/null || true)
+    _TUI_SAVED_STTY=""
+    [[ -t 0 ]] && _TUI_SAVED_STTY=$(stty -g 2>/dev/null || true)
+    return 0
+}
+
+# A signal must end the program. A trap that only cleans up would let the menu go on,
+# and a menu without a terminal reads "Enter" forever.
+_tui_on_signal() {
+    if [[ $_TUI_CRITICAL -gt 0 ]]; then _TUI_PENDING="$1"; return 0; fi
+    exit "$1"
+}
+
+_tui_set_traps() {
+    trap '_tui_on_signal 130' INT
+    trap '_tui_on_signal 143' TERM
+    trap '_tui_on_signal 129' HUP
 }
 
 tui_init() {
     _tui_save_terminal
-    trap _tui_cleanup EXIT INT TERM HUP PIPE
+    _TUI_READY=1
+    trap _tui_cleanup EXIT
+    _tui_set_traps
     # Handle terminal resize — update cached dimensions
     trap '_tui_update_dims' WINCH 2>/dev/null || true
+}
+
+# Between these two, Ctrl-C and a lost connection cannot stop a half-made change.
+# (Ignored signals are also ignored by the commands we start.)
+tui_critical_begin() {
+    _TUI_CRITICAL=$((_TUI_CRITICAL + 1))
+    [[ $_TUI_CRITICAL -eq 1 ]] || return 0
+    trap '' INT HUP
+    trap '_tui_on_signal 143' TERM
+}
+tui_critical_end() {
+    [[ $_TUI_CRITICAL -gt 0 ]] && _TUI_CRITICAL=$((_TUI_CRITICAL - 1))
+    [[ $_TUI_CRITICAL -eq 0 ]] || return 0
+    if [[ $_TUI_READY -eq 1 ]]; then _tui_set_traps; else trap - INT HUP TERM; fi
+    if [[ -n "$_TUI_PENDING" ]]; then exit "$_TUI_PENDING"; fi
+}
+
+# Input is gone (terminal closed): stop the whole program, also from inside $( )
+_tui_input_lost() {
+    [[ $_TUI_READY -eq 1 && $_TUI_CRITICAL -eq 0 ]] && kill -HUP $$ 2>/dev/null
+    return 1
 }
 
 # ── Terminal dimensions (cached, updated on resize) ───────
@@ -136,14 +181,17 @@ tui_box_line() {
                 done
                 truncated+="$seq"
             else
+                local ch_w=1
+                [[ "$ch" == [[:ascii:]] ]] || ch_w=$(str_visible_len "$ch")
+                [[ $((vis_count + ch_w)) -gt $max_vis ]] && break
                 truncated+="$ch"
-                vis_count=$((vis_count + 1))
+                vis_count=$((vis_count + ch_w))
                 i=$((i + 1))
             fi
         done
         # Use already-expanded text (actual ESC bytes, not literal \033)
         text="${truncated}$(printf '%b' "${C_RESET}")…"
-        padding=0
+        padding=$((max_vis - vis_count))
     fi
 
     local lborder rborder
@@ -264,7 +312,10 @@ _SPINNER_PID=""
 
 spinner_start() {
     local msg="${1:-Working...}"
+    if [[ ! -t 2 ]]; then return 0; fi
+    spinner_stop
     (
+        trap - INT TERM HUP EXIT WINCH
         set +e  # Spinner: broken pipe on terminal disconnect is not an error
         local i=0
         while true; do
@@ -278,7 +329,7 @@ spinner_start() {
 
 spinner_stop() {
     if [[ -n "$_SPINNER_PID" ]]; then
-        kill "$_SPINNER_PID" 2>/dev/null
+        kill "$_SPINNER_PID" 2>/dev/null || true
         wait "$_SPINNER_PID" 2>/dev/null || true
         _SPINNER_PID=""
         echo -ne '\033[2K\r' >&2
@@ -286,31 +337,33 @@ spinner_stop() {
 }
 
 # ── Read single keypress ───────────────────────────────────
-# Returns: the character pressed. Arrow keys return "UP"/"DOWN"/"LEFT"/"RIGHT"
+# Sets KEY: the character pressed, "" for Enter, UP/DOWN/LEFT/RIGHT/ESC, or "EOF" when the
+# terminal is gone (the program then ends). It sets a variable instead of printing because
+# "$(read_key)" would hold back signals until the next key.
+KEY=""
 read_key() {
-    local key
-    IFS= read -rn1 key || return 0
-    # Check for escape sequence (arrow keys — these stay silent)
-    if [[ "$key" == $'\x1b' ]]; then
-        local key2="" key3=""
-        IFS= read -rsn1 -t 0.5 key2 2>/dev/null || true
-        if [[ "$key2" == "[" ]]; then
-            IFS= read -rsn1 -t 0.5 key3 2>/dev/null || true
-            case "$key3" in
-                A) echo "UP" ;;
-                B) echo "DOWN" ;;
-                C) echo "RIGHT" ;;
-                D) echo "LEFT" ;;
-                *) echo "ESC" ;;
-            esac
-        else
-            echo "ESC"
-        fi
-        # Flush any remaining buffered input from fast key repeats
-        while IFS= read -rsn1 -t 0.01 _ 2>/dev/null; do :; done
-    else
-        echo "$key"
+    local key="" key2="" key3=""
+    KEY=""
+    if ! IFS= read -rn1 key; then
+        KEY="EOF"
+        _tui_input_lost || return 0
     fi
+    if [[ "$key" != $'\x1b' ]]; then KEY="$key"; return 0; fi
+    # Escape sequence (arrow keys)
+    KEY="ESC"
+    IFS= read -rsn1 -t 0.5 key2 2>/dev/null || true
+    if [[ "$key2" == "[" || "$key2" == "O" ]]; then
+        IFS= read -rsn1 -t 0.5 key3 2>/dev/null || true
+        # Longer sequences (Delete, Page Up, F-keys) end in a letter or ~
+        case "$key3" in
+            A) KEY="UP" ;;
+            B) KEY="DOWN" ;;
+            C) KEY="RIGHT" ;;
+            D) KEY="LEFT" ;;
+        esac
+    fi
+    # Flush any remaining buffered input from fast key repeats
+    while IFS= read -rsn1 -t 0.01 _ 2>/dev/null; do :; done
 }
 
 # ── Menu system ─────────────────────────────────────────────
@@ -318,11 +371,16 @@ read_key() {
 # Returns: selected index (0-based) in $MENU_RESULT
 MENU_RESULT=""
 
+# Keys for menu items: 1-9, then a-p (q is "quit")
+readonly _MENU_KEYS="123456789abcdefghijklmnop"
+_menu_key()   { local k="${_MENU_KEYS:$1:1}"; echo "${k:- }"; }
+_menu_index() { local rest="${_MENU_KEYS%%"${1,,}"*}"; echo "${#rest}"; }
+
 tui_menu() {
     local title="$1"
     local -n _menu_opts="$2"
     local -n _menu_descs="$3"
-    local selected=0
+    local selected=0 i
     local count=${#_menu_opts[@]}
 
     local w
@@ -331,7 +389,7 @@ tui_menu() {
 
     while true; do
         # Full clean redraw each time (reliable across all terminals)
-        echo -ne '\033[H\033[J'  # cursor home + clear to end
+        _tui_esc '\033[H\033[J'  # cursor home + clear to end
 
         tui_box_top "$w"
         tui_box_line "$w" "  ${C_BOLD}${title}${C_RESET}" "left"
@@ -342,12 +400,8 @@ tui_menu() {
             local prefix=" "
             local label="${_menu_opts[$i]}"
             local num_label=""
-            # Show number key hint (1-9) for quick access
-            if [[ $((i + 1)) -le 9 ]]; then
-                num_label="${C_DIM}$((i + 1)).${C_RESET} "
-            else
-                num_label="   "
-            fi
+            # Quick access keys: 1-9, then a, b, c...
+            num_label="${C_DIM}$(_menu_key "$i").${C_RESET} "
 
             if [[ $i -eq $selected ]]; then
                 prefix="${C_CYAN}${C_BOLD}▸${C_RESET}"
@@ -374,7 +428,7 @@ tui_menu() {
         printf '  %bEnter choice:%b ' "${C_CYAN}" "${C_RESET}"
 
         local key
-        key=$(read_key)
+        read_key; key="$KEY"
         case "$key" in
             UP)
                 [[ $selected -gt 0 ]] && selected=$((selected - 1))
@@ -387,13 +441,14 @@ tui_menu() {
                 cursor_hide
                 return 0
                 ;;
-            q|Q|0)
+            q|Q|0|EOF)
                 MENU_RESULT=-1
                 cursor_hide
                 return 1
                 ;;
-            [1-9])
-                local adj=$((key - 1))
+            [1-9a-pA-P])
+                local adj
+                adj=$(_menu_index "$key")
                 if [[ $adj -lt $count ]]; then
                     MENU_RESULT=$adj
                     cursor_hide
@@ -416,13 +471,16 @@ tui_prompt() {
     else
         echo -ne " ${C_CYAN}${prompt}${C_RESET}: " >&2
     fi
-    read -r result || true
+    if ! read -r result && [[ -z "$result" ]]; then
+        # No terminal any more: do not go on with default answers
+        _tui_input_lost || return 1
+    fi
     result="${result:-$default}"
     # Enforce max length and strip control characters (security)
     result="${result:0:$max_len}"
     # Remove control chars except tab (prevent terminal injection)
-    result=$(printf '%s' "$result" | tr -d '\001-\010\013\014\016-\037')
-    echo "$result"
+    result=$(printf '%s' "$result" | tr -d '\001-\010\013-\037\177')
+    printf '%s\n' "$result"
 }
 
 # ── Validated prompt (retries on invalid input) ────────────
@@ -432,15 +490,15 @@ tui_prompt_validated() {
     local prompt="$1" validator="$2" max_attempts="${3:-3}" default="${4:-}"
     local attempt result
     for (( attempt=1; attempt<=max_attempts; attempt++ )); do
-        result=$(tui_prompt "$prompt" "$default")
-        [[ -z "$result" && -z "$default" ]] && { msg_warn "Input required"; continue; }
+        result=$(tui_prompt "$prompt" "$default") || return 1
+        [[ -z "$result" && -z "$default" ]] && { msg_warn "Input required" >&2; continue; }
         if "$validator" "$result" 2>/dev/null; then
-            echo "$result"
+            printf '%s\n' "$result"
             return 0
         fi
-        msg_warn "Invalid input: ${result} (attempt ${attempt}/${max_attempts})"
+        msg_warn "Invalid input: ${result} (attempt ${attempt}/${max_attempts})" >&2
     done
-    msg_err "Max attempts reached"
+    msg_err "Max attempts reached" >&2
     return 1
 }
 
@@ -452,7 +510,7 @@ tui_multiselect() {
     local title="$1"
     local -n ms_opts="$2"
     local -n ms_selected="$3"
-    local cursor=0
+    local cursor=0 i
     local count=${#ms_opts[@]}
 
     local w
@@ -460,7 +518,7 @@ tui_multiselect() {
     [[ $w -gt 68 ]] && w=68
 
     while true; do
-        echo -ne '\033[H\033[J'
+        _tui_esc '\033[H\033[J'
 
         tui_box_top "$w"
         tui_box_line "$w" "  ${C_BOLD}${title}${C_RESET}"
@@ -476,19 +534,8 @@ tui_multiselect() {
             fi
 
             local label="${ms_opts[$i]}"
-            # Number/letter label for quick access
-            local key_label=""
-            if [[ $i -lt 9 ]]; then
-                key_label="${C_DIM}$((i + 1)).${C_RESET} "
-            elif [[ $i -eq 9 ]]; then
-                key_label="${C_DIM}a.${C_RESET} "
-            elif [[ $i -eq 10 ]]; then
-                key_label="${C_DIM}b.${C_RESET} "
-            elif [[ $i -eq 11 ]]; then
-                key_label="${C_DIM}c.${C_RESET} "
-            else
-                key_label="   "
-            fi
+            local key_label
+            key_label="${C_DIM}$(_menu_key "$i").${C_RESET} "
 
             if [[ $i -eq $cursor ]]; then
                 label="${C_CYAN}${C_BOLD}${ms_opts[$i]}${C_RESET}"
@@ -504,24 +551,22 @@ tui_multiselect() {
         cursor_show
 
         local key
-        key=$(read_key)
+        read_key; key="$KEY"
         cursor_hide
         case "$key" in
             UP)    [[ $cursor -gt 0 ]] && cursor=$((cursor - 1)) ;;
             DOWN)  [[ $cursor -lt $((count - 1)) ]] && cursor=$((cursor + 1)) ;;
             " ")   ms_selected[$cursor]=$(( 1 - ${ms_selected[cursor]:-0} )) ;;
             "")    return 0 ;;  # Enter = confirm
-            0|q|Q) return 1 ;;  # Cancel
-            [1-9])
-                local adj=$((key - 1))
+            0|q|Q|EOF) return 1 ;;  # Cancel
+            [1-9a-pA-P])
+                local adj
+                adj=$(_menu_index "$key")
                 if [[ $adj -lt $count ]]; then
                     ms_selected[$adj]=$(( 1 - ${ms_selected[adj]:-0} ))
                     cursor=$adj
                 fi
                 ;;
-            a|A) [[ 9 -lt $count ]] && { ms_selected[9]=$(( 1 - ${ms_selected[9]:-0} )); cursor=9; } ;;
-            b|B) [[ 10 -lt $count ]] && { ms_selected[10]=$(( 1 - ${ms_selected[10]:-0} )); cursor=10; } ;;
-            c|C) [[ 11 -lt $count ]] && { ms_selected[11]=$(( 1 - ${ms_selected[11]:-0} )); cursor=11; } ;;
         esac
     done
 }
@@ -614,10 +659,34 @@ tui_confirm() {
     local hint
     [[ "$default" == "y" ]] && hint="${C_BOLD}Y${C_RESET}/n" || hint="y/${C_BOLD}N${C_RESET}"
 
+    local answer="" got=0
     echo -ne "\n ${C_YELLOW}${SYM_WARN}${C_RESET} ${msg} [${hint}] "
-    read -rsn1 answer || true
-    read -r -t 0.01 -n 10000 _ 2>/dev/null || true  # flush remaining input
+    read -rsn1 answer && got=1
+    [[ -t 0 ]] && { read -r -t 0.01 -n 10000 _ 2>/dev/null || true; }  # flush remaining input
     echo ""
+    [[ $got -eq 1 ]] || return 1     # no terminal: never a yes
     answer="${answer:-$default}"
     [[ "${answer,,}" == "y" ]]
+}
+
+# Yes/no question that answers itself with "no" after some seconds.
+# Used when silence means that the person has lost the connection.
+# tui_confirm_timeout <question> <seconds>
+tui_confirm_timeout() {
+    local msg="$1" end=$((SECONDS + $2)) answer rc left
+    while read -r -t 0.01 -n 10000 _ 2>/dev/null; do :; done
+    echo ""
+    while (( (left = end - SECONDS) > 0 )); do
+        printf '\r %b%s%b %s [y/n] %b(%ds)%b  ' "$C_YELLOW" "$SYM_WARN" "$C_RESET" "$msg" "$C_DIM" "$left" "$C_RESET" 2>/dev/null
+        answer=""
+        if [[ -t 1 ]]; then read -rsn1 -t 1 answer; rc=$?; else read -rsn1 -t "$left" answer; rc=$?; fi
+        case "${rc}:${answer,,}" in
+            0:y) echo ""; return 0 ;;
+            0:n) echo ""; return 1 ;;
+            0:*) ;;                       # another key: ask again
+            *)   [[ $rc -gt 128 ]] || { echo "" 2>/dev/null; return 1; } ;;   # >128 = this second is over
+        esac
+    done
+    echo ""
+    return 1
 }

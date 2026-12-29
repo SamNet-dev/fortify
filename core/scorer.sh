@@ -5,7 +5,7 @@ set -euo pipefail
 
 # ── Default score weights per module category ──────────────
 # Modules can override via an optional weight() function
-declare -A SCORE_WEIGHTS=(
+declare -gA SCORE_WEIGHTS=(
     [xray]=25
     [singbox]=25
     [firewall_mod]=20
@@ -42,6 +42,7 @@ calculate_overall_score() {
 
     local total_weight=0
     local weighted_sum=0
+    local mod
 
     for mod in "${ACTIVE_MODULES[@]}"; do
         local weight
@@ -96,6 +97,7 @@ print_score_dashboard() {
 # ── Print detailed score breakdown ──────────────────────────
 print_score_breakdown() {
     msg_header "Score Breakdown"
+    local mod
 
     for mod in "${ACTIVE_MODULES[@]}"; do
         local name score weight
@@ -117,9 +119,10 @@ print_score_breakdown() {
 }
 
 # ── Print findings summary ──────────────────────────────────
+# print_findings_summary [max lines]
 print_findings_summary() {
-    local findings=()
-    local line
+    local max="${1:-9}" findings=()
+    local line f
 
     while IFS= read -r line; do
         [[ -n "$line" ]] && findings+=("$line")
@@ -148,27 +151,27 @@ print_findings_summary() {
 
     tui_thin_box_top "$inner"
 
-    # Show criticals first (max 5)
+    # Show criticals first
     local shown=0
     for f in "${criticals[@]}"; do
-        [[ $shown -ge 5 ]] && break
-        local display="${f:0:$((inner - 4))}"
+        [[ $shown -ge $max ]] && break
+        local display="${f:0:$((inner - 5))}"
         tui_thin_box_line "$inner" "${C_RED}${SYM_CROSS}${C_RESET} ${display}"
         shown=$((shown + 1))
     done
 
-    # Then warnings (fill up to 5 total)
+    # Then warnings
     for f in "${warnings[@]}"; do
-        [[ $shown -ge 5 ]] && break
-        local display="${f:0:$((inner - 4))}"
+        [[ $shown -ge $max ]] && break
+        local display="${f:0:$((inner - 5))}"
         tui_thin_box_line "$inner" "${C_YELLOW}${SYM_WARN}${C_RESET} ${display}"
         shown=$((shown + 1))
     done
 
     # Show a few goods if room
     for f in "${goods[@]}"; do
-        [[ $shown -ge 7 ]] && break
-        local display="${f:0:$((inner - 4))}"
+        [[ $shown -ge $max ]] && break
+        local display="${f:0:$((inner - 5))}"
         tui_thin_box_line "$inner" "${C_GREEN}${SYM_CHECK}${C_RESET} ${display}"
         shown=$((shown + 1))
     done
@@ -178,7 +181,7 @@ print_findings_summary() {
 
 # ── Generate JSON report ────────────────────────────────────
 generate_json_report() {
-    local overall
+    local overall mod
     overall=$(calculate_overall_score)
 
     if has_cmd jq; then
